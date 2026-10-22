@@ -84,9 +84,13 @@ async function createTransaction(
       type: (data.type as 'expense' | 'income') ?? 'expense',
       amount: ((data.amount as number) ?? 25000).toString(),
       currency: (data.currency as string) ?? 'IDR',
-      categoryId: cat?.id ?? 0,
+      categoryId: (data.categoryId as number) ?? cat?.id ?? 0,
       description: (data.description as string) ?? 'Test coffee',
-      date: new Date(),
+      date: data.date
+        ? data.date instanceof Date
+          ? data.date
+          : new Date(data.date as string)
+        : new Date(),
     })
     .returning();
 
@@ -687,5 +691,414 @@ describe('Transactions API', () => {
     expect(todayData).toBeDefined();
     expect(todayData?.income).toBe(150000);
     expect(todayData?.expense).toBe(50000);
+  });
+
+  it('calculates spending changes across equal-length adjacent windows with deltas and percentages', async () => {
+    const cookies = await getAuthCookies(`spending-adj-${Date.now()}@example.com`);
+    const acct = await createAccount(cookies, 'AdjBank');
+
+    const [catFood] = await db
+      .insert(categories)
+      .values({ name: `food-${Date.now()}`, label: 'Food' })
+      .returning();
+    const [catTransport] = await db
+      .insert(categories)
+      .values({ name: `transport-${Date.now()}`, label: 'Transport' })
+      .returning();
+
+    // Current range: 2026-05-10 to 2026-05-16 (7 days)
+    // Previous range: 2026-05-03 to 2026-05-09 (7 days)
+
+    // Food: 100k previous (May 5), 250k current (May 12) -> +150k (+150%)
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 100000,
+      categoryId: catFood.id,
+      date: '2026-05-05T12:00:00.000Z',
+      accountId: acct.id,
+    });
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 250000,
+      categoryId: catFood.id,
+      date: '2026-05-12T12:00:00.000Z',
+      accountId: acct.id,
+    });
+
+    // Transport: 80k previous (May 7), 20k current (May 14) -> -60k (-75%)
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 80000,
+      categoryId: catTransport.id,
+      date: '2026-05-07T12:00:00.000Z',
+      accountId: acct.id,
+    });
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 20000,
+      categoryId: catTransport.id,
+      date: '2026-05-14T12:00:00.000Z',
+      accountId: acct.id,
+    });
+
+    // Out of bounds: May 2 (before previous) and May 17 (after current)
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 500000,
+      categoryId: catFood.id,
+      date: '2026-05-02T12:00:00.000Z',
+      accountId: acct.id,
+    });
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 500000,
+      categoryId: catFood.id,
+      date: '2026-05-17T12:00:00.000Z',
+      accountId: acct.id,
+    });
+
+    const res = await app.handle(
+      new Request('http://localhost/api/transactions/stats?from=2026-05-10&to=2026-05-16', {
+        headers: { Cookie: cookies },
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      data: {
+        spendingChanges: {
+          increases: Array<{
+            label: string;
+            currentAmount: number;
+            previousAmount: number;
+            amountChange: number;
+            percentageChange: number | null;
+          }>;
+          decreases: Array<{
+            label: string;
+            currentAmount: number;
+            previousAmount: number;
+            amountChange: number;
+            percentageChange: number | null;
+          }>;
+        };
+      };
+    };
+
+    expect(body.data.spendingChanges.increases).toHaveLength(1);
+    expect(body.data.spendingChanges.increases[0]).toEqual({
+      id: catFood.id,
+      label: 'Food',
+      currentAmount: 250000,
+      previousAmount: 100000,
+      amountChange: 150000,
+      percentageChange: 150,
+    });
+
+    expect(body.data.spendingChanges.decreases).toHaveLength(1);
+    expect(body.data.spendingChanges.decreases[0]).toEqual({
+      id: catTransport.id,
+      label: 'Transport',
+      currentAmount: 20000,
+      previousAmount: 80000,
+      amountChange: -60000,
+      percentageChange: -75,
+    });
+  });
+
+  it('handles union of categories across periods and null percentage for zero baseline', async () => {
+    const cookies = await getAuthCookies(`spending-union-${Date.now()}@example.com`);
+    const acct = await createAccount(cookies, 'UnionBank');
+
+    const [catNew] = await db
+      .insert(categories)
+      .values({ name: `gym-${Date.now()}`, label: 'Gym' })
+      .returning();
+    const [catDropped] = await db
+      .insert(categories)
+      .values({ name: `sub-${Date.now()}`, label: 'Subscription' })
+      .returning();
+
+    // Current: 2026-06-01 to 2026-06-07 (7 days)
+    // Previous: 2026-05-25 to 2026-05-31 (7 days)
+
+    // Gym: 0 in previous, 200k in current -> New category (null percentage)
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 200000,
+      categoryId: catNew.id,
+      date: '2026-06-03T10:00:00.000Z',
+      accountId: acct.id,
+    });
+
+    // Subscription: 150k in previous, 0 in current -> -100%
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 150000,
+      categoryId: catDropped.id,
+      date: '2026-05-28T10:00:00.000Z',
+      accountId: acct.id,
+    });
+
+    const res = await app.handle(
+      new Request('http://localhost/api/transactions/stats?from=2026-06-01&to=2026-06-07', {
+        headers: { Cookie: cookies },
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      data: {
+        spendingChanges: {
+          increases: Array<{
+            label: string;
+            currentAmount: number;
+            previousAmount: number;
+            amountChange: number;
+            percentageChange: number | null;
+          }>;
+          decreases: Array<{
+            label: string;
+            currentAmount: number;
+            previousAmount: number;
+            amountChange: number;
+            percentageChange: number | null;
+          }>;
+        };
+      };
+    };
+
+    expect(body.data.spendingChanges.increases[0]).toEqual({
+      id: catNew.id,
+      label: 'Gym',
+      currentAmount: 200000,
+      previousAmount: 0,
+      amountChange: 200000,
+      percentageChange: null,
+    });
+
+    expect(body.data.spendingChanges.decreases[0]).toEqual({
+      id: catDropped.id,
+      label: 'Subscription',
+      currentAmount: 0,
+      previousAmount: 150000,
+      amountChange: -150000,
+      percentageChange: -100,
+    });
+  });
+
+  it('ranks by absolute amount change, enforces tie-breaking by label, and caps at 3 items', async () => {
+    const cookies = await getAuthCookies(`spending-rank-${Date.now()}@example.com`);
+    const acct = await createAccount(cookies, 'RankBank');
+
+    // 4 increase categories
+    const [incA] = await db
+      .insert(categories)
+      .values({ name: `alpha-${Date.now()}`, label: 'Alpha' })
+      .returning();
+    const [incB] = await db
+      .insert(categories)
+      .values({ name: `beta-${Date.now()}`, label: 'Beta' })
+      .returning();
+    const [incC] = await db
+      .insert(categories)
+      .values({ name: `gamma-${Date.now()}`, label: 'Gamma' })
+      .returning();
+    const [incD] = await db
+      .insert(categories)
+      .values({ name: `delta-${Date.now()}`, label: 'Delta' })
+      .returning();
+
+    // Current: 2026-07-08 to 2026-07-14 (7 days)
+    // Previous: 2026-07-01 to 2026-07-07 (7 days)
+
+    // Gamma: +100k (10k -> 110k) [Rank 1]
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 10000,
+      categoryId: incC.id,
+      date: '2026-07-03T10:00:00.000Z',
+      accountId: acct.id,
+    });
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 110000,
+      categoryId: incC.id,
+      date: '2026-07-10T10:00:00.000Z',
+      accountId: acct.id,
+    });
+
+    // Alpha: +50k (10k -> 60k) [Rank 2, tie with Beta, Alpha < Beta]
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 10000,
+      categoryId: incA.id,
+      date: '2026-07-03T10:00:00.000Z',
+      accountId: acct.id,
+    });
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 60000,
+      categoryId: incA.id,
+      date: '2026-07-10T10:00:00.000Z',
+      accountId: acct.id,
+    });
+
+    // Beta: +50k (10k -> 60k) [Rank 3, tie with Alpha, Beta > Alpha]
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 10000,
+      categoryId: incB.id,
+      date: '2026-07-03T10:00:00.000Z',
+      accountId: acct.id,
+    });
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 60000,
+      categoryId: incB.id,
+      date: '2026-07-10T10:00:00.000Z',
+      accountId: acct.id,
+    });
+
+    // Delta: +20k (10k -> 30k) [Rank 4, should be capped out]
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 10000,
+      categoryId: incD.id,
+      date: '2026-07-03T10:00:00.000Z',
+      accountId: acct.id,
+    });
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 30000,
+      categoryId: incD.id,
+      date: '2026-07-10T10:00:00.000Z',
+      accountId: acct.id,
+    });
+
+    const res = await app.handle(
+      new Request('http://localhost/api/transactions/stats?from=2026-07-08&to=2026-07-14', {
+        headers: { Cookie: cookies },
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      data: {
+        spendingChanges: {
+          increases: Array<{ label: string; amountChange: number }>;
+        };
+      };
+    };
+
+    expect(body.data.spendingChanges.increases).toHaveLength(3);
+    expect(body.data.spendingChanges.increases[0].label).toBe('Gamma');
+    expect(body.data.spendingChanges.increases[0].amountChange).toBe(100000);
+    expect(body.data.spendingChanges.increases[1].label).toBe('Alpha');
+    expect(body.data.spendingChanges.increases[1].amountChange).toBe(50000);
+    expect(body.data.spendingChanges.increases[2].label).toBe('Beta');
+    expect(body.data.spendingChanges.increases[2].amountChange).toBe(50000);
+  });
+
+  it('filters spending changes by account and ignores income transactions', async () => {
+    const cookies = await getAuthCookies(`spending-acct-${Date.now()}@example.com`);
+    const acct1 = await createAccount(cookies, 'Acct1');
+    const acct2 = await createAccount(cookies, 'Acct2');
+
+    const [cat] = await db
+      .insert(categories)
+      .values({ name: `books-${Date.now()}`, label: 'Books' })
+      .returning();
+
+    // Current: 2026-08-10 to 2026-08-16
+    // Acct1: Expense 40k in current, 0 in previous -> +40k
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 40000,
+      categoryId: cat.id,
+      date: '2026-08-12T10:00:00.000Z',
+      accountId: acct1.id,
+    });
+    // Acct1: Income 100k in current -> MUST be ignored
+    await createTransaction(cookies, {
+      type: 'income',
+      amount: 100000,
+      categoryId: cat.id,
+      date: '2026-08-12T10:00:00.000Z',
+      accountId: acct1.id,
+    });
+    // Acct2: Expense 200k in current -> MUST be ignored when filtered to Acct1
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 200000,
+      categoryId: cat.id,
+      date: '2026-08-12T10:00:00.000Z',
+      accountId: acct2.id,
+    });
+
+    const res = await app.handle(
+      new Request(
+        `http://localhost/api/transactions/stats?from=2026-08-10&to=2026-08-16&accountId=${acct1.id}`,
+        { headers: { Cookie: cookies } },
+      ),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      data: {
+        spendingChanges: {
+          increases: Array<{ label: string; currentAmount: number; amountChange: number }>;
+        };
+      };
+    };
+
+    expect(body.data.spendingChanges.increases).toHaveLength(1);
+    expect(body.data.spendingChanges.increases[0].currentAmount).toBe(40000);
+    expect(body.data.spendingChanges.increases[0].amountChange).toBe(40000);
+  });
+
+  it('returns empty increases and decreases when no expenses or unchanged spending', async () => {
+    const cookies = await getAuthCookies(`spending-unchanged-${Date.now()}@example.com`);
+    const acct = await createAccount(cookies, 'EmptyBank');
+
+    // Case A: No expenses at all
+    const resEmpty = await app.handle(
+      new Request('http://localhost/api/transactions/stats?from=2026-09-01&to=2026-09-07', {
+        headers: { Cookie: cookies },
+      }),
+    );
+    const bodyEmpty = (await resEmpty.json()) as {
+      data: { spendingChanges: { increases: unknown[]; decreases: unknown[] } };
+    };
+    expect(bodyEmpty.data.spendingChanges.increases).toEqual([]);
+    expect(bodyEmpty.data.spendingChanges.decreases).toEqual([]);
+
+    // Case B: Category spending is identical in both periods (amountChange === 0)
+    const [cat] = await db
+      .insert(categories)
+      .values({ name: `same-${Date.now()}`, label: 'Same' })
+      .returning();
+
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 50000,
+      categoryId: cat.id,
+      date: '2026-08-28T10:00:00.000Z', // Previous: 2026-08-25 to 2026-08-31
+      accountId: acct.id,
+    });
+    await createTransaction(cookies, {
+      type: 'expense',
+      amount: 50000,
+      categoryId: cat.id,
+      date: '2026-09-03T10:00:00.000Z', // Current: 2026-09-01 to 2026-09-07
+      accountId: acct.id,
+    });
+
+    const resSame = await app.handle(
+      new Request('http://localhost/api/transactions/stats?from=2026-09-01&to=2026-09-07', {
+        headers: { Cookie: cookies },
+      }),
+    );
+    const bodySame = (await resSame.json()) as {
+      data: { spendingChanges: { increases: unknown[]; decreases: unknown[] } };
+    };
+    expect(bodySame.data.spendingChanges.increases).toEqual([]);
+    expect(bodySame.data.spendingChanges.decreases).toEqual([]);
   });
 });
