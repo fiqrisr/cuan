@@ -96,7 +96,17 @@
     "clickToClearFilter": "Klik untuk hapus filter",
     "filterActive": "Terfilter",
     "topCategory": "Kategori teratas",
-    "totalExpenses": "Total pengeluaran"
+    "totalExpenses": "Total pengeluaran",
+    "spendingChanges": "Perubahan Pengeluaran per Kategori",
+    "spendingChangesSubtitle": "Peningkatan dan penurunan terbesar dibanding periode sebelumnya dengan durasi yang sama",
+    "topIncreases": "Peningkatan Terbesar",
+    "topDecreases": "Penurunan Terbesar",
+    "noIncreases": "Tidak ada peningkatan pengeluaran pada periode ini",
+    "noDecreases": "Tidak ada penurunan pengeluaran pada periode ini",
+    "noSpendingChanges": "Tidak ada perubahan pengeluaran untuk dibandingkan pada periode ini",
+    "newCategory": "Baru",
+    "previousPeriod": "Sebelumnya",
+    "currentPeriod": "Saat ini"
   },
   "transactions": {
     "title": "Aktivitas",

@@ -96,7 +96,17 @@
     "clickToClearFilter": "Click to clear filter",
     "filterActive": "Filtered",
     "topCategory": "Top category",
-    "totalExpenses": "Total expenses"
+    "totalExpenses": "Total expenses",
+    "spendingChanges": "Spending Changes by Category",
+    "spendingChangesSubtitle": "Largest increases and decreases compared with the previous period of equal length",
+    "topIncreases": "Top Increases",
+    "topDecreases": "Top Decreases",
+    "noIncreases": "No spending increases in this period",
+    "noDecreases": "No spending decreases in this period",
+    "noSpendingChanges": "No spending changes to compare for this period",
+    "newCategory": "New",
+    "previousPeriod": "Previous",
+    "currentPeriod": "Current"
   },
   "transactions": {
     "title": "Activity",

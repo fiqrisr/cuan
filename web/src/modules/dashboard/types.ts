@@ -1,3 +1,17 @@
+export type CategorySpendingChange = {
+  id: number | null;
+  label: string;
+  currentAmount: number;
+  previousAmount: number;
+  amountChange: number;
+  percentageChange: number | null;
+};
+
+export type SpendingChanges = {
+  increases: CategorySpendingChange[];
+  decreases: CategorySpendingChange[];
+};
+
 export type DashboardStats = {
   summary: {
     totalIncome: number;
@@ -16,6 +30,7 @@ export type DashboardStats = {
     income: number;
     expense: number;
   }[];
+  spendingChanges: SpendingChanges;
 };
 
 export type DashboardStatsResponse = {
