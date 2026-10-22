@@ -84,21 +84,17 @@ export function SpendingInsights({ spendingChanges }: Props) {
                               variant="destructive"
                               className="font-mono text-[11px] px-1.5 py-0.5"
                             >
-                              +{item.percentageChange.toFixed(1)}%
+                              {`+${item.percentageChange.toFixed(1)}%`}
                             </Badge>
                           )}
                           <span className="font-mono text-sm font-semibold text-destructive">
-                            +{formatCurrency(item.amountChange)}
+                            {`+${formatCurrency(item.amountChange)}`}
                           </span>
                         </div>
                       </div>
                       <div className="flex items-center justify-between text-xs text-muted-foreground font-mono">
-                        <span>
-                          {t('dashboard.currentPeriod')}: {formatCurrency(item.currentAmount)}
-                        </span>
-                        <span>
-                          {t('dashboard.previousPeriod')}: {formatCurrency(item.previousAmount)}
-                        </span>
+                        <span>{`${t('dashboard.currentPeriod')}: ${formatCurrency(item.currentAmount)}`}</span>
+                        <span>{`${t('dashboard.previousPeriod')}: ${formatCurrency(item.previousAmount)}`}</span>
                       </div>
                     </li>
                   ))}
@@ -142,17 +138,13 @@ export function SpendingInsights({ spendingChanges }: Props) {
                               : `${t('dashboard.newCategory')}`}
                           </Badge>
                           <span className="font-mono text-sm font-semibold text-primary">
-                            -{formatCurrency(Math.abs(item.amountChange))}
+                            {`-${formatCurrency(Math.abs(item.amountChange))}`}
                           </span>
                         </div>
                       </div>
                       <div className="flex items-center justify-between text-xs text-muted-foreground font-mono">
-                        <span>
-                          {t('dashboard.currentPeriod')}: {formatCurrency(item.currentAmount)}
-                        </span>
-                        <span>
-                          {t('dashboard.previousPeriod')}: {formatCurrency(item.previousAmount)}
-                        </span>
+                        <span>{`${t('dashboard.currentPeriod')}: ${formatCurrency(item.currentAmount)}`}</span>
+                        <span>{`${t('dashboard.previousPeriod')}: ${formatCurrency(item.previousAmount)}`}</span>
                       </div>
                     </li>
                   ))}

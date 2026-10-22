@@ -767,6 +767,7 @@ describe('Transactions API', () => {
       data: {
         spendingChanges: {
           increases: Array<{
+            id: number | null;
             label: string;
             currentAmount: number;
             previousAmount: number;
@@ -774,6 +775,7 @@ describe('Transactions API', () => {
             percentageChange: number | null;
           }>;
           decreases: Array<{
+            id: number | null;
             label: string;
             currentAmount: number;
             previousAmount: number;
@@ -849,6 +851,7 @@ describe('Transactions API', () => {
       data: {
         spendingChanges: {
           increases: Array<{
+            id: number | null;
             label: string;
             currentAmount: number;
             previousAmount: number;
@@ -856,6 +859,7 @@ describe('Transactions API', () => {
             percentageChange: number | null;
           }>;
           decreases: Array<{
+            id: number | null;
             label: string;
             currentAmount: number;
             previousAmount: number;
