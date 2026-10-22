@@ -5,6 +5,7 @@ import { useGetAccountListQuery } from '@/modules/account/hooks/use-get-account-
 import { useGetTransactionListQuery } from '@/modules/tx/hooks/use-get-transaction-list-query';
 import { CategoryBreakdown } from '../components/category-breakdown';
 import { RecentTransactions } from '../components/recent-transactions';
+import { SpendingInsights } from '../components/spending-insights';
 import { SpendingTrend, type SpendingTrendFilter } from '../components/spending-trend';
 import { SummaryCards } from '../components/summary-cards';
 import { useGetDashboardStatsQuery } from '../hooks/use-get-dashboard-stats-query';
@@ -149,6 +150,10 @@ export function DashboardPage() {
                 <Skeleton className="flex-1 w-full" />
               </div>
             </div>
+            <div className="rounded-xl glass-panel p-6 flex flex-col gap-4 h-[220px]">
+              <Skeleton className="h-6 w-48" />
+              <Skeleton className="flex-1 w-full" />
+            </div>
           </div>
         ) : stats ? (
           <>
@@ -170,6 +175,7 @@ export function DashboardPage() {
               />
               <CategoryBreakdown categories={stats.categories} />
             </div>
+            <SpendingInsights spendingChanges={stats.spendingChanges} />
 
             <RecentTransactions transactions={transactions} />
           </>
