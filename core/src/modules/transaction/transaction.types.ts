@@ -51,6 +51,19 @@ export type TransactionStatsFilters = {
   from?: string;
   to?: string;
 };
+export type CategorySpendingChange = {
+  id: number | null;
+  label: string;
+  currentAmount: number;
+  previousAmount: number;
+  amountChange: number;
+  percentageChange: number | null;
+};
+
+export type SpendingChanges = {
+  increases: CategorySpendingChange[];
+  decreases: CategorySpendingChange[];
+};
 
 export type TransactionStats = {
   summary: {
@@ -70,4 +83,5 @@ export type TransactionStats = {
     income: number;
     expense: number;
   }[];
+  spendingChanges: SpendingChanges;
 };

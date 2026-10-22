@@ -83,6 +83,19 @@ export const GetTransactionStatsRequestDto = t.Object({
 });
 
 export type GetTransactionStatsRequest = typeof GetTransactionStatsRequestDto.static;
+export const CategorySpendingChangeDto = t.Object({
+  id: t.Union([t.Number(), t.Null()]),
+  label: t.String(),
+  currentAmount: t.Number(),
+  previousAmount: t.Number(),
+  amountChange: t.Number(),
+  percentageChange: t.Union([t.Number(), t.Null()]),
+});
+
+export const SpendingChangesDto = t.Object({
+  increases: t.Array(CategorySpendingChangeDto),
+  decreases: t.Array(CategorySpendingChangeDto),
+});
 
 export const GetTransactionStatsResponseDto = t.Object({
   data: t.Object({
@@ -107,6 +120,7 @@ export const GetTransactionStatsResponseDto = t.Object({
         expense: t.Number(),
       }),
     ),
+    spendingChanges: SpendingChangesDto,
   }),
 });
 

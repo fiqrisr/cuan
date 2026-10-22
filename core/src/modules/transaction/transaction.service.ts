@@ -6,8 +6,10 @@ import { logger } from '@/lib/logger';
 import { metrics } from '@/lib/metrics';
 import type { Transaction } from './transaction.schema';
 import type {
+  CategorySpendingChange,
   FormattedTransaction,
   PaginatedResult,
+  SpendingChanges,
   TransactionFilters,
   TransactionStats,
   TransactionStatsFilters,
@@ -430,14 +432,49 @@ export class TransactionService {
   }
 
   async getStats(filters: TransactionStatsFilters): Promise<TransactionStats> {
-    const toDate = filters.to ? new Date(`${filters.to}T23:59:59.999Z`) : new Date();
+    const toDate = filters.to
+      ? filters.to.includes('T')
+        ? new Date(filters.to)
+        : new Date(`${filters.to}T23:59:59.999Z`)
+      : new Date();
     const fromDate = filters.from
-      ? new Date(`${filters.from}T00:00:00.000Z`)
+      ? filters.from.includes('T')
+        ? new Date(filters.from)
+        : new Date(`${filters.from}T00:00:00.000Z`)
       : new Date(toDate.getTime() - 30 * 24 * 60 * 60 * 1000);
+
+    const startUtcMidnight = Date.UTC(
+      fromDate.getUTCFullYear(),
+      fromDate.getUTCMonth(),
+      fromDate.getUTCDate(),
+      0,
+      0,
+      0,
+      0,
+    );
+    const endUtcMidnight = Date.UTC(
+      toDate.getUTCFullYear(),
+      toDate.getUTCMonth(),
+      toDate.getUTCDate(),
+      0,
+      0,
+      0,
+      0,
+    );
+
+    const MS_PER_DAY = 24 * 60 * 60 * 1000;
+    const diffDays = Math.round((endUtcMidnight - startUtcMidnight) / MS_PER_DAY);
+    const inclusiveDays = Math.max(1, diffDays + 1);
+
+    const prevToMidnight = startUtcMidnight - MS_PER_DAY;
+    const prevFromMidnight = prevToMidnight - (inclusiveDays - 1) * MS_PER_DAY;
+
+    const prevFromDate = new Date(prevFromMidnight);
+    const prevToDate = new Date(prevToMidnight + MS_PER_DAY - 1);
 
     const conditions = [
       eq(transactions.userId, filters.userId),
-      gte(transactions.date, fromDate),
+      gte(transactions.date, prevFromDate),
       lte(transactions.date, toDate),
     ];
 
@@ -451,11 +488,29 @@ export class TransactionService {
       .where(and(...conditions))
       .orderBy(transactions.date);
 
+    const currentRows: typeof rows = [];
+    const prevExpenseCategoryMap = new Map<number, number>();
+
+    const fromTime = fromDate.getTime();
+    const toTime = toDate.getTime();
+    const prevFromTime = prevFromDate.getTime();
+    const prevToTime = prevToDate.getTime();
+
+    for (const row of rows) {
+      const rowTime = row.date.getTime();
+      if (rowTime >= fromTime && rowTime <= toTime) {
+        currentRows.push(row);
+      } else if (rowTime >= prevFromTime && rowTime <= prevToTime && row.type === 'expense') {
+        const amount = Number(row.amount);
+        const current = prevExpenseCategoryMap.get(row.categoryId) ?? 0;
+        prevExpenseCategoryMap.set(row.categoryId, current + amount);
+      }
+    }
     // 1. Calculate Summary Info
     let totalIncome = 0;
     let totalExpense = 0;
 
-    for (const row of rows) {
+    for (const row of currentRows) {
       const amount = Number(row.amount);
       if (row.type === 'income') {
         totalIncome += amount;
@@ -469,7 +524,7 @@ export class TransactionService {
 
     // 2. Calculate Category Breakdown for Expenses
     const categoryAmountMap = new Map<number, number>();
-    for (const row of rows) {
+    for (const row of currentRows) {
       if (row.type === 'expense') {
         const amount = Number(row.amount);
         const current = categoryAmountMap.get(row.categoryId) ?? 0;
@@ -477,15 +532,16 @@ export class TransactionService {
       }
     }
 
-    const categoryIds = [...categoryAmountMap.keys()];
+    const allCategoryIds = Array.from(
+      new Set([...categoryAmountMap.keys(), ...prevExpenseCategoryMap.keys()]),
+    );
     const cats =
-      categoryIds.length > 0
+      allCategoryIds.length > 0
         ? await db.query.categories.findMany({
-            where: (c, { inArray }) => inArray(c.id, categoryIds),
+            where: (c, { inArray }) => inArray(c.id, allCategoryIds),
           })
         : [];
     const catMap = new Map<number, string>(cats.map(c => [c.id, c.label]));
-
     const categoriesBreakdown = Array.from(categoryAmountMap.entries())
       .map(([catId, amount]) => {
         const label = catMap.get(catId) ?? 'Uncategorized';
@@ -518,7 +574,7 @@ export class TransactionService {
       dailyMap.set(toDateStr, { income: 0, expense: 0 });
     }
 
-    for (const row of rows) {
+    for (const row of currentRows) {
       const dateStr = row.date.toISOString().split('T')[0];
       const amount = Number(row.amount);
       const dayData = dailyMap.get(dateStr) ?? { income: 0, expense: 0 };
@@ -540,6 +596,55 @@ export class TransactionService {
       }))
       .sort((a, b) => a.date.localeCompare(b.date));
 
+    // 4. Calculate Spending Changes by Category
+    const increasesCandidates: CategorySpendingChange[] = [];
+    const decreasesCandidates: CategorySpendingChange[] = [];
+
+    for (const catId of allCategoryIds) {
+      const currentAmount = categoryAmountMap.get(catId) ?? 0;
+      const previousAmount = prevExpenseCategoryMap.get(catId) ?? 0;
+      const amountChange = Math.round((currentAmount - previousAmount) * 100) / 100;
+      const label = catMap.get(catId) ?? 'Uncategorized';
+
+      let percentageChange: number | null = null;
+      if (previousAmount > 0) {
+        percentageChange =
+          Math.round(((currentAmount - previousAmount) / previousAmount) * 100 * 100) / 100;
+      }
+
+      const changeItem: CategorySpendingChange = {
+        id: catId,
+        label,
+        currentAmount: Math.round(currentAmount * 100) / 100,
+        previousAmount: Math.round(previousAmount * 100) / 100,
+        amountChange,
+        percentageChange,
+      };
+
+      if (amountChange > 0) {
+        increasesCandidates.push(changeItem);
+      } else if (amountChange < 0) {
+        decreasesCandidates.push(changeItem);
+      }
+    }
+
+    increasesCandidates.sort((a, b) => {
+      const diff = Math.abs(b.amountChange) - Math.abs(a.amountChange);
+      if (diff !== 0) return diff;
+      return a.label.localeCompare(b.label);
+    });
+
+    decreasesCandidates.sort((a, b) => {
+      const diff = Math.abs(b.amountChange) - Math.abs(a.amountChange);
+      if (diff !== 0) return diff;
+      return a.label.localeCompare(b.label);
+    });
+
+    const spendingChanges: SpendingChanges = {
+      increases: increasesCandidates.slice(0, 3),
+      decreases: decreasesCandidates.slice(0, 3),
+    };
+
     return {
       summary: {
         totalIncome: Math.round(totalIncome * 100) / 100,
@@ -549,6 +654,7 @@ export class TransactionService {
       },
       categories: categoriesBreakdown,
       daily: dailyStats,
+      spendingChanges,
     };
   }
 }
