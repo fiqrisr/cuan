@@ -234,6 +234,7 @@ import {
 import { parseMoneyToUnits, unitsToNumber } from '@/lib/money';
 import { auth } from '@/modules/auth';
 import type { ChatResponse } from '@/modules/chat/chat.service';
+import { chatHistoryService } from '@/modules/chat/chat-history.service';
 
 async function clearDatabase(): Promise<void> {
   await db.delete(chatMessages);
@@ -381,6 +382,136 @@ describe('POST /api/chat', () => {
     // Verify both saved in DB
     const allTx = await db.query.transactions.findMany();
     expect(allTx.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('does not partially save multi-transaction input when a later item fails validation', async () => {
+    currentMockResponse = {
+      toolToCall: 'add_transaction',
+      args: {
+        transactions: [
+          {
+            type: 'expense',
+            amount: 15000,
+            currency: 'IDR',
+            category: 'food-beverage',
+            description: 'Coffee',
+            date: '2026-06-25T08:00:00.000Z',
+          },
+          {
+            type: 'expense',
+            amount: 30000,
+            currency: 'IDR',
+            category: 'missing-category',
+            description: 'Lunch',
+            date: '2026-06-25T12:00:00.000Z',
+          },
+        ],
+      },
+      text: 'Gagal.',
+    };
+
+    const cookies = await signUpAndGetCookies(`chat-multi-fail-${Date.now()}@example.com`);
+    const acct = await createAccount(cookies, 'Cash');
+
+    const response = await chat(cookies, 'coffee 15k, lunch 30k');
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as ChatResponse;
+    expect(body.data.transactions).toBeUndefined();
+    expect(body.data.toolErrors?.[0].message).toContain("Category 'missing-category' not found");
+    expect(await db.query.transactions.findMany()).toHaveLength(0);
+    const accountRow = await db.query.financialAccounts.findFirst({
+      where: (fa, { eq }) => eq(fa.id, acct.id),
+    });
+    expect(unitsToNumber(accountRow?.balanceUnits ?? 0)).toBe(1000000);
+  });
+
+  it('rejects multi-transaction input with an unknown account before writing anything', async () => {
+    currentMockResponse = {
+      toolToCall: 'add_transaction',
+      args: {
+        transactions: [
+          {
+            type: 'expense',
+            amount: 15000,
+            currency: 'IDR',
+            category: 'food-beverage',
+            description: 'Coffee',
+            date: '2026-06-25T08:00:00.000Z',
+          },
+          {
+            type: 'expense',
+            amount: 30000,
+            currency: 'IDR',
+            category: 'food-beverage',
+            accountName: 'Unknown Account',
+            description: 'Lunch',
+            date: '2026-06-25T12:00:00.000Z',
+          },
+        ],
+      },
+      text: 'Gagal.',
+    };
+
+    const cookies = await signUpAndGetCookies(`chat-multi-unknown-acct-${Date.now()}@example.com`);
+    await createAccount(cookies, 'Cash');
+
+    const response = await chat(cookies, 'coffee 15k, lunch 30k');
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as ChatResponse;
+    expect(body.data.transactions).toBeUndefined();
+    expect(body.data.toolErrors?.[0].message).toContain(
+      "Financial account 'Unknown Account' not found",
+    );
+    expect(await db.query.transactions.findMany()).toHaveLength(0);
+  });
+
+  it('creates transactions across multiple accounts in one atomic batch', async () => {
+    currentMockResponse = {
+      toolToCall: 'add_transaction',
+      args: {
+        transactions: [
+          {
+            type: 'expense',
+            amount: 10000,
+            currency: 'IDR',
+            category: 'food-beverage',
+            accountName: 'Wallet',
+            description: 'Coffee',
+            date: '2026-06-25T08:00:00.000Z',
+          },
+          {
+            type: 'expense',
+            amount: 20000,
+            currency: 'IDR',
+            category: 'food-beverage',
+            accountName: 'Bank',
+            description: 'Lunch',
+            date: '2026-06-25T12:00:00.000Z',
+          },
+        ],
+      },
+      text: 'Berhasil catat 2 transaksi.',
+    };
+
+    const cookies = await signUpAndGetCookies(`chat-multi-accts-${Date.now()}@example.com`);
+    const wallet = await createAccount(cookies, 'Wallet');
+    const bank = await createAccount(cookies, 'Bank');
+
+    const response = await chat(cookies, 'coffee 10k, lunch 20k');
+
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as ChatResponse;
+    expect(body.data.transactions?.map(tx => tx.amount)).toEqual([10000, 20000]);
+    const walletRow = await db.query.financialAccounts.findFirst({
+      where: (fa, { eq }) => eq(fa.id, wallet.id),
+    });
+    const bankRow = await db.query.financialAccounts.findFirst({
+      where: (fa, { eq }) => eq(fa.id, bank.id),
+    });
+    expect(unitsToNumber(walletRow?.balanceUnits ?? 0)).toBe(990000);
+    expect(unitsToNumber(bankRow?.balanceUnits ?? 0)).toBe(980000);
   });
 
   it('uses default account when no account name is specified', async () => {
@@ -849,6 +980,139 @@ describe('POST /api/chat/stream', () => {
 
     const history = await getHistory(cookies);
     expect(history.data).toEqual([]);
+  });
+
+  it('retries a failed partial turn without duplicating the user message', async () => {
+    const email = `chat-stream-retry-${Date.now()}@example.com`;
+    const cookies = await signUpAndGetCookies(email);
+    const dbUser = await db.query.user.findFirst({
+      where: (u, { eq }) => eq(u.email, email),
+    });
+    if (!dbUser) throw new Error('User not found');
+    const generation = await chatHistoryService.getGeneration(dbUser.id);
+    const turn = await chatHistoryService.startTurn(dbUser.id, generation, 'Retry me');
+    await chatHistoryService.saveAssistantTurn(dbUser.id, generation, turn.turnId, {
+      id: 'partial-assistant',
+      parts: [{ type: 'text', text: 'Partial reply' }],
+    });
+
+    currentMockResponse = { text: 'Retry succeeded' };
+    const response = await chatStream(cookies, 'Retry me', { retry: true });
+    expect(response.status).toBe(200);
+    await response.text();
+
+    const rows = await chatHistoryService.getMessages(dbUser.id);
+    expect(rows.filter(row => row.role === 'user')).toHaveLength(1);
+    expect(rows.filter(row => row.role === 'user')[0].parts).toEqual([
+      { type: 'text', text: 'Retry me' },
+    ]);
+    expect(rows.filter(row => row.role === 'assistant')).toHaveLength(1);
+    const assistantText = rows
+      .filter(row => row.role === 'assistant')[0]
+      .parts.filter(part => part.type === 'text')
+      .map(part => part.text)
+      .join('');
+    expect(assistantText).toContain('Retry succeeded');
+    expect(assistantText).not.toContain('Partial reply');
+  });
+
+  it('falls back to a normal new turn when retrying without a matching latest user message', async () => {
+    currentMockResponse = { text: 'Fresh reply' };
+    const cookies = await signUpAndGetCookies(
+      `chat-stream-retry-fallback-${Date.now()}@example.com`,
+    );
+
+    const response = await chatStream(cookies, 'first message', { retry: true });
+    expect(response.status).toBe(200);
+    await response.text();
+
+    const history = await getHistory(cookies);
+    expect(history.data).toHaveLength(2);
+    expect(history.data[0].role).toBe('user');
+    expect(history.data[1].role).toBe('assistant');
+  });
+
+  it('rejects retry deletion and save when the history generation changed', async () => {
+    const email = `chat-stream-retry-stale-${Date.now()}@example.com`;
+    const cookies = await signUpAndGetCookies(email);
+    const dbUser = await db.query.user.findFirst({
+      where: (u, { eq }) => eq(u.email, email),
+    });
+    if (!dbUser) throw new Error('User not found');
+    const generation = await chatHistoryService.getGeneration(dbUser.id);
+    const turn = await chatHistoryService.startTurn(dbUser.id, generation, 'Retry me');
+    await chatHistoryService.saveAssistantTurn(dbUser.id, generation, turn.turnId, {
+      id: 'partial-assistant',
+      parts: [{ type: 'text', text: 'Partial reply' }],
+    });
+
+    await db
+      .insert(chatHistoryState)
+      .values({ userId: dbUser.id, generation: generation + 1 })
+      .onConflictDoUpdate({
+        target: chatHistoryState.userId,
+        set: { generation: generation + 1 },
+      });
+
+    const retryTurn = await chatHistoryService.prepareRetryTurn(dbUser.id, generation, 'Retry me');
+    expect(retryTurn?.persisted).toBe(false);
+    const rowsBeforeSave = await chatHistoryService.getMessages(dbUser.id);
+    expect(rowsBeforeSave.some(row => row.role === 'assistant')).toBe(true);
+
+    const saved = await chatHistoryService.saveAssistantTurn(dbUser.id, generation, turn.turnId, {
+      id: 'replacement-assistant',
+      parts: [{ type: 'text', text: 'Replacement reply' }],
+    });
+    expect(saved).toBe(false);
+    const history = await getHistory(cookies);
+    expect(history.data.filter(row => row.role === 'assistant')).toHaveLength(1);
+  });
+
+  it('stops a turn with client partial parts and invalidates in-flight saves', async () => {
+    const email = `chat-stream-stop-${Date.now()}@example.com`;
+    const cookies = await signUpAndGetCookies(email);
+    const dbUser = await db.query.user.findFirst({
+      where: (u, { eq }) => eq(u.email, email),
+    });
+    if (!dbUser) throw new Error('User not found');
+    const generation = await chatHistoryService.getGeneration(dbUser.id);
+    const turn = await chatHistoryService.startTurn(dbUser.id, generation, 'Stop me');
+    await chatHistoryService.saveAssistantTurn(dbUser.id, generation, turn.turnId, {
+      id: 'stale-assistant',
+      parts: [{ type: 'text', text: 'Server partial' }],
+    });
+
+    const stopRes = await app.handle(
+      new Request('http://localhost/api/chat/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookies },
+        body: JSON.stringify({
+          message: 'Stop me',
+          parts: [{ type: 'step-start' }, { type: 'text', text: 'Client partial' }],
+        }),
+      }),
+    );
+    expect(stopRes.status).toBe(200);
+    const stopBody = (await stopRes.json()) as { success: boolean; persisted: boolean };
+    expect(stopBody).toEqual({ success: true, persisted: true });
+    expect(await chatHistoryService.getGeneration(dbUser.id)).toBe(generation + 1);
+
+    const staleSaved = await chatHistoryService.saveAssistantTurn(
+      dbUser.id,
+      generation,
+      turn.turnId,
+      { id: 'stale-assistant', parts: [{ type: 'text', text: 'Late server partial' }] },
+    );
+    expect(staleSaved).toBe(false);
+
+    const history = await getHistory(cookies);
+    expect(history.data).toHaveLength(2);
+    expect(history.data[0].role).toBe('user');
+    expect(history.data[1].role).toBe('assistant');
+    expect(history.data[1].parts).toEqual([
+      { type: 'step-start' },
+      { type: 'text', text: 'Client partial' },
+    ]);
   });
 
   it('returns 401 without auth', async () => {
