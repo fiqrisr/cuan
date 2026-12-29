@@ -14,6 +14,8 @@ export const chatMessages = sqliteTable(
     role: text('role').$type<'user' | 'assistant' | 'system'>().notNull(),
     content: text('content').notNull(),
     toolCalls: text('tool_calls'),
+    parts: text('parts'),
+    turnId: text('turn_id'),
     createdAt: integer('created_at', { mode: 'timestamp_ms' })
       .default(sql`(cast(unixepoch('subsecond') * 1000 as integer))`)
       .notNull(),
@@ -31,5 +33,17 @@ export const chatMessagesRelations = relations(chatMessages, ({ one }) => ({
   }),
 }));
 
+export const chatHistoryState = sqliteTable(
+  'chat_history_state',
+  {
+    userId: text('user_id')
+      .primaryKey()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    generation: integer('generation').notNull().default(0),
+  },
+  table => [index('chat_history_state_generation_idx').on(table.generation)],
+);
+
 export type ChatMessageRow = typeof chatMessages.$inferSelect;
 export type NewChatMessageRow = typeof chatMessages.$inferInsert;
+export type ChatHistoryStateRow = typeof chatHistoryState.$inferSelect;

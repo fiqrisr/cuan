@@ -22,6 +22,13 @@
       "when": 1789200000000,
       "tag": "0002_add_chat_messages",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1798533599883,
+      "tag": "0003_chat_message_parts_and_state",
+      "breakpoints": true
     }
   ]
 }

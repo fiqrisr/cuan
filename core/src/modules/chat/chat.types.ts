@@ -1,3 +1,13 @@
+import type { UIMessage } from 'ai';
+
+export type ChatUIMessage = UIMessage;
+
+export type ChatToolError = {
+  toolName: string;
+  toolCallId: string;
+  message: string;
+};
+
 export type ChatResult = {
   intent: string;
   reply: string;
@@ -9,6 +19,7 @@ export type ChatResult = {
   transfer?: SavedTransfer;
   updatedTransaction?: unknown;
   deletedTransaction?: unknown;
+  toolErrors?: ChatToolError[];
 };
 
 export type SavedTransfer = {
