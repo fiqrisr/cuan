@@ -477,6 +477,64 @@ export class ChatService {
             { event: 'chat_stream_save_failed', userId, err },
             'failed to persist streamed chat message',
           );
+        });
+      return persistChain;
+    };
+
+    const CHECKPOINT_INTERVAL_MS = 300;
+    let lastCheckpointAt = 0;
+    let checkpointTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleCheckpoint = () => {
+      const now = Date.now();
+      if (now - lastCheckpointAt >= CHECKPOINT_INTERVAL_MS) {
+        lastCheckpointAt = now;
+        if (checkpointTimer) {
+          clearTimeout(checkpointTimer);
+          checkpointTimer = undefined;
+        }
+        void persistLatest();
+        return;
+      }
+
+      if (!checkpointTimer) {
+        checkpointTimer = setTimeout(
+          () => {
+            checkpointTimer = undefined;
+            lastCheckpointAt = Date.now();
+            void persistLatest();
+          },
+          CHECKPOINT_INTERVAL_MS - (now - lastCheckpointAt),
+        );
+      }
+    };
+    const flushPersistence = async () => {
+      if (checkpointTimer) {
+        clearTimeout(checkpointTimer);
+        checkpointTimer = undefined;
+      }
+      await persistLatest(true);
+    };
+
+    const monitorWaiters: Array<() => void> = [];
+    const nextMonitorUpdate = () =>
+      new Promise<void>(resolve => {
+        monitorWaiters.push(resolve);
+      });
+    const resolveMonitorWaiters = () => {
+      for (const resolve of monitorWaiters.splice(0)) resolve();
+    };
+
+    let monitorPromise: Promise<void>;
+    const onAbort = () => {
+      closeMonitor();
+      void monitorPromise;
+    };
+
+    monitorPromise = (async () => {
+      try {
+        for await (const message of readUIMessageStream<ChatUIMessage>({ stream: monitorStream })) {
+          latestMessage = message;
+          resolveMonitorWaiters();
         }
       } catch (err) {
         logger.error(
