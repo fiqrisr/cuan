@@ -10,11 +10,13 @@ We use a Vercel AI SDK Tool Calling architecture. The AI acts as a parser and co
 
 - **Endpoints:**
   - `POST /api/chat`: Non-streaming endpoint returning full structured tool results and text response.
-  - `POST /api/chat/stream`: SSE streaming endpoint returning incremental text deltas, reasoning, and tool states.
-  - `GET /api/chat/messages`: Retrieves the authenticated user's recent persisted conversation history (up to 15 messages).
-  - `DELETE /api/chat/messages`: Clears the authenticated user's conversation history.
+  - `POST /api/chat/stream`: AI SDK UIMessage SSE stream returning text/reasoning/tool parts. Accepts optional `retry: true` to regenerate the latest matching user turn.
+  - `POST /api/chat/stop`: Persists the client's received assistant parts for the latest matching user turn and advances the history generation so the stopped stream cannot append further parts.
+  - `GET /api/chat/messages`: Retrieves the authenticated user's persisted conversation as `UIMessage` parts (rolling window of up to 15 messages, pruned by complete turn).
+  - `DELETE /api/chat/messages`: Clears persisted history and advances the history generation guard so in-flight responses cannot re-save stale turns.
 - **Controller:** `chat.controller.ts` routes incoming messages and requests to `ChatService`.
 - **Service:** `chat.service.ts` loads prior conversation turns, invokes the LLM (via the Vercel AI SDK), coordinates tool execution, persists chat turns to Cloudflare D1, and enforces rolling retention limits.
+- **Web client:** `web/src/modules/chat/hooks/use-chat-stream.ts` uses `@ai-sdk/react` `useChat` with `DefaultChatTransport`; it parses UIMessage parts, exposes stop/retry, and renders deterministic tool cards.
 - **Handlers:**
   - `add-transaction.handler.ts`
   - `update-transaction.handler.ts`
@@ -52,12 +54,13 @@ Used when the user wants to cancel, undo, or delete a recorded transaction (e.g.
   - Returns deleted transaction details so the LLM can confirm the deletion.
 
 ### 4. `query_finances`
-Used for analytical questions about the user's data (e.g., "what's my biggest expense this week?").
+Used for analytical questions about the user's data (e.g., "what's my biggest expense this week?", "what is my BCA balance?").
 - **Behavior:**
-  - The LLM identifies the `queryType` (e.g., `biggest_expense`, `total_spent`, `category_breakdown`) and any `filters`.
-  - The backend executes safe Drizzle ORM queries on Cloudflare D1.
-  - The backend returns raw data (e.g. `{ total: 50000 }`) to the LLM.
-  - The LLM reads this real data to generate an accurate, conversational response without hallucinating.
+  - The LLM identifies the `queryType` (`biggest_expense`, `biggest_income`, `total_spent`, `total_income`, `transaction_count`, `recent_transactions`, `category_breakdown`, `account_balances`) and any `filters` (`period`, `category`, `accountName`, `currency`, `type`, `limit`).
+  - The backend executes safe Drizzle ORM queries on Cloudflare D1 using integer money units.
+  - Income/expense/biggest/category/typed-count totals exclude internal `transfer` entries; `recent_transactions` retains transfers for history questions.
+  - Currency resolves from explicit `filters.currency`, otherwise a named account's currency, otherwise `IDR`. Monetary query outputs include the resolved `currency`.
+  - `account_balances` returns each account's exact balance string and its own currency; `accountName` is matched only within the authenticated user.
 
 ### 5. `manage_account`
 Used for account management operations via chat.
@@ -79,20 +82,30 @@ Used when the user wants to transfer money between two of their own financial ac
   - The LLM extracts the `sourceAccount`, `destinationAccount`, `amount`, and `date`.
   - The backend verifies both accounts exist, retrieves the system `transfer` category, and atomically records the transfer as two transaction entries.
   - The backend adjusts balances of both accounts atomically inside a D1 `db.batch()` block.
+  - Both transaction legs are marked `kind: 'transfer'` and excluded from reporting totals while remaining visible in history and account balances.
   - The handler returns the updated account balances and recorded transactions, allowing the LLM to format a detailed confirmation response.
 
 ## Conversational Memory & Persistence
 
 To support continuous conversation and referential requests ("make *that* 50k", "delete *the last one*"):
-1. **Multi-Turn Context:** Up to 14 previous conversation turns are loaded from the database or supplied in the request `history` payload and passed directly to `streamText`/`generateText`.
-2. **D1 Message Persistence:** Chat turns are persisted to the `chat_messages` table (`id`, `user_id`, `role`, `content`, `tool_calls`, `created_at`) so conversations survive page reloads and device switches.
-3. **Rolling Retention Pruning:** To optimize token usage and storage, message history is capped at 15 messages per user. Whenever new messages are saved, older messages beyond the most recent 15 are pruned automatically.
+1. **Multi-Turn Context:** Persisted `UIMessage` parts are converted to model messages with `convertToModelMessages`, replaying tool calls/results so transaction IDs and tool outputs remain available for corrections.
+2. **D1 Message Persistence:** Turns are persisted to `chat_messages` (`id`, `user_id`, `role`, `content`, `parts`, `turn_id`, `created_at`) with paired user/assistant rows linked by `turn_id`. Partial assistant parts persist when a stream is stopped.
+3. **Rolling Retention Pruning:** Message history is capped at 15 messages per user; pruning removes oldest complete turns and keeps the latest turn intact.
+4. **Stop/Retry:** Stopping aborts the stream, calls `POST /api/chat/stop` with the received assistant parts, and advances the generation guard so late chunks cannot modify the stopped turn. Server-side checkpoints also persist partial assistant parts during streaming. Retry (`retry: true`) reuses the latest matching user turn, deletes its previous assistant rows under the generation guard, replays prior turns, and replaces the failed/partial response without adding a duplicate user message.
+5. **Generation Guard:** `chat_history_state.generation` increments on clear; message writes and retry deletions only succeed for the generation active when the turn started.
+
+## Result Cards
+
+The UI renders deterministic cards from tool outputs rather than relying only on LLM-formatted text:
+- Saved transactions, transfers, and query rows link to `/transactions` or `/accounts/$accountId/transactions` filtered by account/date/search when identifiers are present.
+- Monetary values format using the tool/query result currency, falling back to `IDR` only when absent.
+- Tool cards render running, completed, and `output-error` states from UIMessage tool parts.
 
 ## OpenAI-Compatible API
 The interaction with the LLM is routed through `lib/ai-provider.ts`. It uses `@ai-sdk/openai` with the Chat Completions API against a single OpenAI-compatible endpoint, configurable via `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL`.
 
 ## Known Gotchas
 
-- **Tool Fallbacks:** The AI might occasionally hallucinate an unsupported tool or format. Vercel AI SDK handles retries automatically up to the `stopWhen: stepCountIs(3)` limit.
+- **Tool Fallbacks:** The AI might occasionally hallucinate an unsupported tool or format. Vercel AI SDK handles step looping up to the `stopWhen: stepCountIs(5)` limit; deterministic cards render tool results even when the final model step emits no text.
 - **Account Matching:** The AI is instructed to return an `accountName`. The handler matches the exact name against the user's database accounts or falls back to the default account.
 - **Local Migrations:** When running local development (`wrangler dev`), ensure local migrations are applied using `bun run db:migrate:local` so that the `chat_messages` table is initialized in the local D1 state.
