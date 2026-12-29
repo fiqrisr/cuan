@@ -137,6 +137,19 @@ export async function deleteChatMessages(): Promise<void> {
   }
 }
 
+export async function saveStoppedTurn(message: string, parts: UIMessage['parts']): Promise<void> {
+  const res = await fetch(CHAT_STOP_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ message, parts }),
+  });
+  handleUnauthorized(res);
+  if (!res.ok) {
+    throw new Error(`Failed to save stopped chat turn (${res.status})`);
+  }
+}
+
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : i18n.t('common.error');
 }
@@ -209,12 +222,13 @@ export function useChatStream(): UseChatStreamReturn {
   const [localError, setLocalError] = useState<string | null>(null);
   const hasSubmittedRef = useRef(false);
 
-  const { messages, status, error, setMessages, sendMessage, stop, clearError } = useChat({
-    transport,
-    onError(err) {
-      telemetry.captureException(err, { metadata: { context: 'chat_stream' } });
-    },
-  });
+  const { messages, status, error, setMessages, sendMessage, stop, regenerate, clearError } =
+    useChat({
+      transport,
+      onError(err) {
+        telemetry.captureException(err, { metadata: { context: 'chat_stream' } });
+      },
+    });
 
   const messagesRef = useRef(messages);
   messagesRef.current = messages;

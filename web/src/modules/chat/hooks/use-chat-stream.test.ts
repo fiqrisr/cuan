@@ -58,6 +58,25 @@ describe('chat request helpers', () => {
       'No user message text',
     );
   });
+
+  test('extracts assistant parts only after the latest user message', () => {
+    const older = assistantMessage('a-old', 'old partial');
+    const current: UIMessage = {
+      id: 'a-new',
+      role: 'assistant',
+      parts: [{ type: 'text', text: 'current partial' }],
+    };
+    expect(
+      extractCurrentAssistantParts([
+        userMessage('u-1', 'old'),
+        older,
+        userMessage('u-2', 'new'),
+        current,
+      ]),
+    ).toEqual([{ type: 'text', text: 'current partial' }]);
+    expect(extractCurrentAssistantParts([userMessage('u-1', 'old'), older])).toEqual(older.parts);
+    expect(extractCurrentAssistantParts([userMessage('u-1', 'old')])).toEqual([]);
+  });
 });
 
 describe('chat history helpers', () => {
