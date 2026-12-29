@@ -1,5 +1,5 @@
 import { Button } from '@cuan/ui';
-import { ArrowUp } from 'lucide-react';
+import { ArrowUp, Square } from 'lucide-react';
 import type React from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -8,9 +8,18 @@ type ChatInputProps = {
   onChange: (v: string) => void;
   onSubmit: (e: React.FormEvent) => void;
   disabled?: boolean;
+  isStreaming?: boolean;
+  onStop?: () => void;
 };
 
-export function ChatInput({ value, onChange, onSubmit, disabled = false }: ChatInputProps) {
+export function ChatInput({
+  value,
+  onChange,
+  onSubmit,
+  disabled = false,
+  isStreaming = false,
+  onStop,
+}: ChatInputProps) {
   const { t } = useTranslation();
   return (
     <div className="shrink-0 px-5 pt-4 pb-26 lg:pb-4 bg-workspace/90 backdrop-blur-xl border-t border-border">
@@ -24,15 +33,29 @@ export function ChatInput({ value, onChange, onSubmit, disabled = false }: ChatI
             disabled={disabled}
             aria-label="Chat message"
           />
-          <Button
-            type="submit"
-            size="icon"
-            className="rounded-xl shrink-0 h-9 w-9 p-0 min-w-0"
-            disabled={disabled || !value.trim()}
-            aria-label={t('chat.send')}
-          >
-            <ArrowUp size={16} strokeWidth={2.5} />
-          </Button>
+          {isStreaming && onStop ? (
+            <Button
+              type="button"
+              size="icon"
+              variant="secondary"
+              className="rounded-xl shrink-0 h-9 w-9 p-0 min-w-0"
+              disabled={disabled}
+              onClick={onStop}
+              aria-label={t('chat.stop')}
+            >
+              <Square size={13} fill="currentColor" />
+            </Button>
+          ) : (
+            <Button
+              type="submit"
+              size="icon"
+              className="rounded-xl shrink-0 h-9 w-9 p-0 min-w-0"
+              disabled={disabled || !value.trim()}
+              aria-label={t('chat.send')}
+            >
+              <ArrowUp size={16} strokeWidth={2.5} />
+            </Button>
+          )}
         </div>
       </form>
     </div>

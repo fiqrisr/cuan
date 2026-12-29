@@ -10,6 +10,7 @@ type ChatMessageListProps = {
   status?: ChatStatus;
   error: string | null;
   onSuggestion: (text: string) => void;
+  onRetry?: () => void;
 };
 
 const PENDING_ASSISTANT: ChatUIMessage = {
@@ -23,6 +24,7 @@ export function ChatMessageList({
   status = 'ready',
   error,
   onSuggestion,
+  onRetry,
 }: ChatMessageListProps) {
   const isBusy = status === 'submitted' || status === 'streaming';
   const lastMessage = messages[messages.length - 1];
@@ -51,7 +53,13 @@ export function ChatMessageList({
             hasGlobalError={false}
           />
         )}
-        {error && <ChatErrorBanner error={error} />}
+        {error && (
+          <ChatErrorBanner
+            error={error}
+            onRetry={onRetry}
+            retrying={status === 'submitted' || status === 'streaming'}
+          />
+        )}
       </MessageScrollerContent>
     </MessageScroller>
   );

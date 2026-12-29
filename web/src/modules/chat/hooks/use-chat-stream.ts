@@ -11,6 +11,7 @@ export type ChatRequestBody = {
   message: string;
   locale: 'en' | 'id';
   timezone: string;
+  retry?: boolean;
 };
 
 export type UseChatStreamReturn = {
@@ -22,10 +23,13 @@ export type UseChatStreamReturn = {
   status: ChatStatus;
   error: string | null;
   handleSubmit: (e: FormEvent) => Promise<void>;
+  stop: () => Promise<void>;
+  retry: () => Promise<void>;
   clearChat: () => Promise<void>;
 };
 
 const CHAT_MESSAGES_URL = `${API_BASE_URL}/api/chat/messages`;
+const CHAT_STOP_URL = `${API_BASE_URL}/api/chat/stop`;
 const CHAT_STREAM_URL = `${API_BASE_URL}/api/chat/stream`;
 
 export function resolveLocale(locale?: string): 'en' | 'id' {
@@ -46,6 +50,21 @@ export function resolveTimezone(timezone?: string): string {
     if (resolved) return resolved;
   }
   return 'Asia/Jakarta';
+}
+
+export function extractCurrentAssistantParts(messages: UIMessage[]): UIMessage['parts'] {
+  let lastUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') {
+      lastUserIndex = i;
+      break;
+    }
+  }
+  if (lastUserIndex === -1) return [];
+  for (let i = messages.length - 1; i > lastUserIndex; i--) {
+    if (messages[i].role === 'assistant') return messages[i].parts;
+  }
+  return [];
 }
 
 export function extractLatestUserText(messages: UIMessage[]): string {
@@ -74,11 +93,12 @@ export function buildChatRequestBody(
   return { message, locale: resolveLocale(locale), timezone: resolveTimezone(timezone) };
 }
 
-export function prepareChatStreamRequest(messages: UIMessage[]) {
+export function prepareChatStreamRequest(messages: UIMessage[], retry: boolean = false) {
   const timezone = resolveTimezone();
   const requestId = generateRequestId();
+  const body = buildChatRequestBody(messages, i18n.language, timezone);
   return {
-    body: buildChatRequestBody(messages, i18n.language, timezone),
+    body: retry ? { ...body, retry: true } : body,
     headers: {
       'Content-Type': 'application/json',
       [HEADER_REQUEST_ID]: requestId,
@@ -177,7 +197,8 @@ export function createChatTransport(): DefaultChatTransport<UIMessage> {
     api: CHAT_STREAM_URL,
     credentials: 'include',
     fetch: telemetryFetch,
-    prepareSendMessagesRequest: ({ messages }) => prepareChatStreamRequest(messages),
+    prepareSendMessagesRequest: ({ messages, trigger }) =>
+      prepareChatStreamRequest(messages, trigger === 'regenerate-message'),
   });
 }
 
@@ -194,6 +215,9 @@ export function useChatStream(): UseChatStreamReturn {
       telemetry.captureException(err, { metadata: { context: 'chat_stream' } });
     },
   });
+
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
 
   const stopRef = useRef(stop);
   stopRef.current = stop;
@@ -228,6 +252,16 @@ export function useChatStream(): UseChatStreamReturn {
   const isLoading = isInitializing || status === 'submitted' || status === 'streaming';
   const displayError = error?.message ?? localError;
 
+  const persistStoppedTurn = useCallback(async (snapshot: UIMessage[]) => {
+    const message = extractLatestUserText(snapshot);
+    if (!message) return;
+    try {
+      await saveStoppedTurn(message, extractCurrentAssistantParts(snapshot));
+    } catch (err) {
+      telemetry.captureException(err, { metadata: { context: 'chat_stop' } });
+    }
+  }, []);
+
   const handleSubmit = useCallback(
     async (e: FormEvent) => {
       e.preventDefault();
@@ -236,7 +270,9 @@ export function useChatStream(): UseChatStreamReturn {
 
       hasSubmittedRef.current = true;
       if (status === 'submitted' || status === 'streaming') {
+        const stoppedMessages = messagesRef.current;
         await stop();
+        await persistStoppedTurn(stoppedMessages);
       }
       setInput('');
       setLocalError(null);
@@ -247,7 +283,7 @@ export function useChatStream(): UseChatStreamReturn {
         setLocalError(getErrorMessage(err));
       }
     },
-    [clearError, input, isInitializing, sendMessage, status, stop],
+    [clearError, input, isInitializing, persistStoppedTurn, sendMessage, status, stop],
   );
 
   const clearChat = useCallback(async () => {
@@ -263,6 +299,29 @@ export function useChatStream(): UseChatStreamReturn {
     }
   }, [clearError, setMessages, stop]);
 
+  const handleStop = useCallback(async () => {
+    const stoppedMessages = messagesRef.current;
+    try {
+      await stop();
+      await persistStoppedTurn(stoppedMessages);
+      telemetry.recordEvent('chat_stream_stopped', { requestId: 'client' }, 'info');
+    } catch (err) {
+      setLocalError(getErrorMessage(err));
+    }
+  }, [persistStoppedTurn, stop]);
+
+  const retry = useCallback(async () => {
+    if (status === 'submitted' || status === 'streaming') return;
+    hasSubmittedRef.current = true;
+    setLocalError(null);
+    clearError();
+    try {
+      await regenerate();
+    } catch (err) {
+      setLocalError(getErrorMessage(err));
+    }
+  }, [clearError, regenerate, status]);
+
   return {
     messages,
     input,
@@ -272,6 +331,8 @@ export function useChatStream(): UseChatStreamReturn {
     status,
     error: displayError,
     handleSubmit,
+    stop: handleStop,
+    retry,
     clearChat,
   };
 }

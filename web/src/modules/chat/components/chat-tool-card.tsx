@@ -1,17 +1,20 @@
 import { Badge } from '@cuan/ui';
 import type { TFunction } from 'i18next';
-import { AlertCircle, ArrowRight, CheckCircle2, Loader2 } from 'lucide-react';
+import { AlertCircle, ArrowRight, CheckCircle2, ExternalLink, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { isRecord } from '@/core/guards';
 import { type ChatToolPart, getChatToolName } from '../types';
 
 type TransactionSummary = {
+  id: string;
+  accountId: string;
   type: string;
   category: string;
   amount: number | null;
   currency: string;
   description: string;
   date: string;
+  dateIso: string;
   accountName: string;
 };
 
@@ -35,11 +38,14 @@ type BreakdownSummary = {
 };
 
 type TransferSummary = {
+  sourceId: string;
+  destinationId: string;
   sourceName: string;
   destinationName: string;
   amount: number | null;
   currency: string;
   date: string;
+  dateIso: string;
   localDate: string;
 };
 
@@ -59,11 +65,14 @@ function parseTransaction(value: unknown): TransactionSummary | null {
   const category = typeof value.category === 'string' ? value.category : '';
   if (amount === null && !description && !category) return null;
   return {
+    id: typeof value.id === 'string' ? value.id : '',
+    accountId: typeof value.accountId === 'string' ? value.accountId : '',
     type: typeof value.type === 'string' ? value.type : '',
     category,
     amount,
     currency: typeof value.currency === 'string' ? value.currency : 'IDR',
     description,
+    dateIso: typeof value.date === 'string' ? value.date : '',
     date:
       typeof value.localDate === 'string'
         ? value.localDate
@@ -102,11 +111,14 @@ function parseTransfer(value: unknown): TransferSummary | null {
     destination && typeof destination.name === 'string' ? destination.name : '';
   if (!sourceName && !destinationName) return null;
   return {
+    sourceId: source && typeof source.id === 'string' ? source.id : '',
+    destinationId: destination && typeof destination.id === 'string' ? destination.id : '',
     sourceName,
     destinationName,
     amount: readNumber(value.amount),
     currency: typeof value.currency === 'string' ? value.currency : 'IDR',
     date: typeof value.date === 'string' ? value.date.slice(0, 10) : '',
+    dateIso: typeof value.date === 'string' ? value.date : '',
     localDate: typeof value.localDate === 'string' ? value.localDate : '',
   };
 }
@@ -117,7 +129,7 @@ function formatMoney(amount: number | null, currency: string, locale: string): s
     return new Intl.NumberFormat(locale, {
       style: 'currency',
       currency: currency || 'IDR',
-      maximumFractionDigits: 0,
+      maximumFractionDigits: 4,
     }).format(amount);
   } catch {
     return `${amount}`;
@@ -162,6 +174,53 @@ function getToolDoneLabel(toolName: string, t: TFunction): string {
   }
 }
 
+function buildHistoryHref(params: {
+  accountId?: string;
+  date?: string;
+  dateIso?: string;
+  search?: string;
+  category?: string;
+  type?: string;
+}): string | null {
+  const searchParams = new URLSearchParams();
+  if (params.dateIso && !Number.isNaN(Date.parse(params.dateIso))) {
+    searchParams.set('from', params.dateIso);
+    searchParams.set('to', params.dateIso);
+    searchParams.set('datePreset', 'custom');
+  } else {
+    const date = params.date?.slice(0, 10);
+    if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      searchParams.set('from', `${date}T00:00:00.000Z`);
+      searchParams.set('to', `${date}T23:59:59.999Z`);
+      searchParams.set('datePreset', 'custom');
+    }
+  }
+  if (params.search) searchParams.set('search', params.search);
+  if (params.category) searchParams.set('category', params.category);
+  if (params.type === 'expense' || params.type === 'income') {
+    searchParams.set('type', params.type);
+  }
+  if (!params.accountId && searchParams.toString().length === 0) return null;
+  const path = params.accountId
+    ? `/accounts/${encodeURIComponent(params.accountId)}/transactions`
+    : '/transactions';
+  const query = searchParams.toString();
+  return query ? `${path}?${query}` : path;
+}
+
+function HistoryLink({ href, t }: { href: string | null; t: TFunction }) {
+  if (!href) return null;
+  return (
+    <a
+      href={href}
+      className="inline-flex items-center gap-1 text-primary hover:underline text-[11px] font-medium pt-1"
+    >
+      {t('chat.viewTransactions')}
+      <ExternalLink size={11} aria-hidden="true" />
+    </a>
+  );
+}
+
 function DetailRow({ label, value }: { label: string; value: string }) {
   if (!value) return null;
   return (
@@ -198,6 +257,15 @@ function TransactionDetails({
       <DetailRow label={t('chat.cardDate')} value={transaction.date} />
       <DetailRow label={t('chat.cardAccount')} value={transaction.accountName} />
       <DetailRow label={t('chat.cardType')} value={typeLabel} />
+      <HistoryLink
+        href={buildHistoryHref({
+          accountId: transaction.accountId || undefined,
+          date: transaction.date,
+          dateIso: transaction.dateIso || undefined,
+          search: transaction.description || undefined,
+        })}
+        t={t}
+      />
     </div>
   );
 }
@@ -228,6 +296,25 @@ function AccountDetails({
 
 function QueryDetails({ output, t, locale }: { output: unknown; t: TFunction; locale: string }) {
   if (!isRecord(output)) return null;
+
+  const accounts = Array.isArray(output.accounts)
+    ? output.accounts.map(parseAccount).filter((item): item is AccountSummary => item !== null)
+    : [];
+  if (accounts.length > 0) {
+    return (
+      <div className="space-y-2">
+        {accounts.map((item, index) => (
+          <div key={`${item.name}-${item.type}-${item.balance}`} className="space-y-1">
+            {index > 0 && <div className="border-t border-border" />}
+            <AccountDetails account={item} t={t} locale={locale} />
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  const queryCurrency =
+    typeof output.currency === 'string' && output.currency ? output.currency : 'IDR';
 
   const transactions = Array.isArray(output.transactions)
     ? output.transactions
@@ -272,7 +359,10 @@ function QueryDetails({ output, t, locale }: { output: unknown; t: TFunction; lo
           <div key={`${item.category}-${item.total}-${item.count}`} className="space-y-1">
             {index > 0 && <div className="border-t border-border" />}
             <DetailRow label={t('chat.cardCategory')} value={item.category} />
-            <DetailRow label={t('chat.cardTotal')} value={formatMoney(item.total, 'IDR', locale)} />
+            <DetailRow
+              label={t('chat.cardTotal')}
+              value={formatMoney(item.total, queryCurrency, locale)}
+            />
             <DetailRow
               label={t('chat.cardFrequency')}
               value={item.count !== null ? String(item.count) : ''}
@@ -287,7 +377,7 @@ function QueryDetails({ output, t, locale }: { output: unknown; t: TFunction; lo
     return (
       <DetailRow
         label={t('chat.cardTotal')}
-        value={formatMoney(readNumber(output.total), 'IDR', locale)}
+        value={formatMoney(readNumber(output.total), queryCurrency, locale)}
       />
     );
   }
@@ -342,6 +432,11 @@ function ToolOutput({
     case 'transfer_funds': {
       const transfer = parseTransfer(output.transfer);
       if (!transfer) return null;
+      const href = buildHistoryHref({
+        accountId: transfer.sourceId || transfer.destinationId || undefined,
+        date: transfer.localDate || transfer.date,
+        dateIso: transfer.dateIso || undefined,
+      });
       return (
         <div className="space-y-1">
           <div className="flex items-center gap-2 font-medium text-foreground">
@@ -354,6 +449,7 @@ function ToolOutput({
             value={formatMoney(transfer.amount, transfer.currency, locale)}
           />
           <DetailRow label={t('chat.cardDate')} value={transfer.localDate || transfer.date} />
+          <HistoryLink href={href} t={t} />
         </div>
       );
     }

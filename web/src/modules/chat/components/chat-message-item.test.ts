@@ -4,6 +4,7 @@ import React from 'react';
 import { renderToString } from 'react-dom/server';
 import '@/core/i18n';
 import i18n from '@/core/i18n';
+import { ChatInput } from './chat-input';
 import { ChatMessageItem } from './chat-message-item';
 import { ChatMessageList } from './chat-message-list';
 
@@ -54,12 +55,14 @@ function toolMessage(): UIMessage {
           savedTransactions: [
             {
               id: 'tx-1',
+              accountId: 'acct-1',
               type: 'expense',
               amount: 20000,
               currency: 'IDR',
               category: 'Makanan & Minuman',
               description: 'Coffee',
               accountName: 'Cash',
+              date: '2026-06-25T08:00:00.000Z',
               localDate: '2026-06-25',
             },
           ],
@@ -158,6 +161,143 @@ describe('ChatMessageItem', () => {
     expect(html).toContain('data-state="output-error"');
     expect(html).toContain('Category &#x27;missing&#x27; not found.');
   });
+
+  test('links saved transactions to account history filtered by date and search', async () => {
+    await i18n.changeLanguage('en');
+
+    const html = renderToString(React.createElement(ChatMessageItem, { message: toolMessage() }));
+
+    expect(html).toContain(
+      '/accounts/acct-1/transactions?from=2026-06-25T08%3A00%3A00.000Z&amp;to=2026-06-25T08%3A00%3A00.000Z&amp;datePreset=custom&amp;search=Coffee',
+    );
+    expect(html).toContain('View transactions');
+  });
+
+  test('links transfers to the source account history for the transfer date', async () => {
+    await i18n.changeLanguage('en');
+    const message: UIMessage = {
+      id: 'assistant-transfer',
+      role: 'assistant',
+      parts: [
+        {
+          type: 'tool-transfer_funds',
+          toolCallId: 'call-transfer',
+          state: 'output-available',
+          input: {
+            sourceAccount: 'Cash',
+            destinationAccount: 'Bank',
+            amount: 50000,
+            currency: 'IDR',
+            date: '2026-06-25T08:00:00.000Z',
+          },
+          output: {
+            transfer: {
+              sourceAccount: { id: 'acct-cash', name: 'Cash', balance: 50000 },
+              destinationAccount: { id: 'acct-bank', name: 'Bank', balance: 50000 },
+              amount: 50000,
+              currency: 'IDR',
+              date: '2026-06-25T08:00:00.000Z',
+              localDate: '2026-06-25',
+            },
+          },
+        } as unknown as UIMessage['parts'][number],
+      ],
+    };
+
+    const html = renderToString(React.createElement(ChatMessageItem, { message }));
+
+    expect(html).toContain('Cash');
+    expect(html).toContain('Bank');
+    expect(html).toContain(
+      '/accounts/acct-cash/transactions?from=2026-06-25T08%3A00%3A00.000Z&amp;to=2026-06-25T08%3A00%3A00.000Z&amp;datePreset=custom',
+    );
+  });
+
+  test('formats query totals using the result currency instead of IDR', async () => {
+    await i18n.changeLanguage('en');
+    const message: UIMessage = {
+      id: 'assistant-usd',
+      role: 'assistant',
+      parts: [
+        {
+          type: 'tool-query_finances',
+          toolCallId: 'call-usd',
+          state: 'output-available',
+          input: { queryType: 'total_spent', filters: { currency: 'USD' } },
+          output: { total: 123.45, currency: 'USD' },
+        },
+      ],
+    };
+
+    const html = renderToString(React.createElement(ChatMessageItem, { message }));
+
+    expect(html).toContain('123.45');
+    expect(html).not.toContain('Rp');
+    expect(html).not.toContain('IDR');
+  });
+
+  test('renders a result card without a broken link when identifiers are missing', async () => {
+    await i18n.changeLanguage('en');
+    const message: UIMessage = {
+      id: 'assistant-missing-id',
+      role: 'assistant',
+      parts: [
+        {
+          type: 'tool-add_transaction',
+          toolCallId: 'call-missing',
+          state: 'output-available',
+          input: {},
+          output: {
+            savedTransactions: [
+              {
+                id: 'tx-1',
+                type: 'expense',
+                amount: 20000,
+                currency: 'IDR',
+                category: 'Makanan & Minuman',
+                description: 'Coffee without account',
+              },
+            ],
+          },
+        },
+      ],
+    };
+
+    const html = renderToString(React.createElement(ChatMessageItem, { message }));
+
+    expect(html).toContain('Coffee without account');
+    expect(html).toContain('/transactions?search=Coffee+without+account');
+    expect(html).not.toContain('/accounts/');
+  });
+});
+
+describe('ChatInput controls', () => {
+  test('shows a stop button while streaming and a send button otherwise', async () => {
+    await i18n.changeLanguage('en');
+    const streaming = renderToString(
+      React.createElement(ChatInput, {
+        value: 'hello',
+        onChange: () => {},
+        onSubmit: () => {},
+        isStreaming: true,
+        onStop: () => {},
+      }),
+    );
+    expect(streaming).toContain('aria-label="Stop"');
+    expect(streaming).not.toContain('aria-label="Send message"');
+
+    const idle = renderToString(
+      React.createElement(ChatInput, {
+        value: 'hello',
+        onChange: () => {},
+        onSubmit: () => {},
+        isStreaming: false,
+        onStop: () => {},
+      }),
+    );
+    expect(idle).toContain('aria-label="Send message"');
+    expect(idle).not.toContain('aria-label="Stop"');
+  });
 });
 
 describe('ChatMessageList with error', () => {
@@ -201,5 +341,21 @@ describe('ChatMessageList with error', () => {
 
     expect(html).toContain('What did I spend?');
     expect(html).toContain('Thinking');
+  });
+
+  test('renders a retry action on the error banner when onRetry is provided', async () => {
+    await i18n.changeLanguage('en');
+    const html = renderToString(
+      React.createElement(ChatMessageList, {
+        messages: [],
+        status: 'error',
+        error: 'Network failed',
+        onSuggestion: () => {},
+        onRetry: () => {},
+      }),
+    );
+
+    expect(html).toContain('Network failed');
+    expect(html).toContain('Retry');
   });
 });
