@@ -196,18 +196,14 @@ describe('Security Hardening & Regression Suite', () => {
       expect(body.code).toBe('VALIDATION_ERROR');
     });
 
-    it('rejects oversized chat history arrays (> 30 items) with 422', async () => {
+    it('rejects empty chat messages with 422', async () => {
       const cookies = await getAuthCookies('chat-history-bounds@example.com');
-      const oversizedHistory = Array.from({ length: 31 }, (_, i) => ({
-        role: 'user' as const,
-        content: `Msg ${i}`,
-      }));
 
       const res = await app.handle(
         new Request('http://localhost/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Cookie: cookies },
-          body: JSON.stringify({ message: 'Hello', history: oversizedHistory }),
+          body: JSON.stringify({ message: '' }),
         }),
       );
 

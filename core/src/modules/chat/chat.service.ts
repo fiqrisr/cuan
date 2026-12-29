@@ -1,40 +1,191 @@
-import { generateText, stepCountIs, streamText } from 'ai';
-import { and, asc, desc, eq, lte } from 'drizzle-orm';
-import { chatMessages, db } from '@/db';
+import {
+  type ContentPart,
+  generateText,
+  stepCountIs,
+  streamText,
+  type ToolSet,
+  type UIMessage,
+} from 'ai';
 import { env } from '@/env';
 import { getLanguageModel } from '@/lib/ai-provider';
+import { BadRequestError } from '@/lib/error';
 import { logger } from '@/lib/logger';
 import { metrics } from '@/lib/metrics';
 import { categoryService } from '../category/category.service';
 import { financialAccountService } from '../financial-account/financial-account.service';
 import { getSystemPrompt, normalizeTimezone } from './chat.prompt';
 import { buildChatTools } from './chat.tools';
-import type { ChatResult, SavedTransaction, SavedTransfer } from './chat.types';
+import type {
+  ChatResult,
+  ChatToolError,
+  ChatUIMessage,
+  SavedTransaction,
+  SavedTransfer,
+} from './chat.types';
+import { chatHistoryService } from './chat-history.service';
 
-export const MAX_CHAT_MESSAGES = 15;
+export const CHAT_MAX_STEPS = 5;
 
-type ChatTurn = { role: 'user' | 'assistant' | 'system'; content: string };
+type PendingToolPart = {
+  index: number;
+  toolName: string;
+  toolCallId: string;
+  input: unknown;
+};
+
+function safeToolErrorMessage(error: unknown): string {
+  if (error instanceof BadRequestError) return error.message;
+  if (error instanceof Error && 'statusCode' in error && error.statusCode === 400) {
+    return error.message;
+  }
+  return 'Unable to complete that action. Please try again.';
+}
+
+function createToolPart(
+  toolName: string,
+  fields: {
+    toolCallId: string;
+    input: unknown;
+    output?: unknown;
+    errorText?: string;
+  },
+): UIMessage['parts'][number] {
+  const type = `tool-${toolName}`;
+  if (fields.errorText !== undefined) {
+    return {
+      type,
+      toolCallId: fields.toolCallId,
+      state: 'output-error',
+      input: fields.input,
+      errorText: fields.errorText,
+    } as UIMessage['parts'][number];
+  }
+  if ('output' in fields) {
+    return {
+      type,
+      toolCallId: fields.toolCallId,
+      state: 'output-available',
+      input: fields.input,
+      output: fields.output,
+    } as UIMessage['parts'][number];
+  }
+  return {
+    type,
+    toolCallId: fields.toolCallId,
+    state: 'input-available',
+    input: fields.input,
+  } as UIMessage['parts'][number];
+}
+
+function buildAssistantPartsFromSteps(
+  steps: Array<{ content: ContentPart<ToolSet>[] }>,
+): UIMessage['parts'] {
+  const parts: UIMessage['parts'] = [];
+  const pendingTools = new Map<string, PendingToolPart>();
+
+  for (const step of steps) {
+    parts.push({ type: 'step-start' });
+    for (const part of step.content) {
+      switch (part.type) {
+        case 'text':
+          if (part.text) parts.push({ type: 'text', text: part.text });
+          break;
+        case 'reasoning':
+          if (part.text) parts.push({ type: 'reasoning', text: part.text });
+          break;
+        case 'tool-call': {
+          const pending: PendingToolPart = {
+            index: parts.length,
+            toolName: part.toolName,
+            toolCallId: part.toolCallId,
+            input: part.input,
+          };
+          pendingTools.set(part.toolCallId, pending);
+          parts.push(
+            createToolPart(part.toolName, {
+              toolCallId: part.toolCallId,
+              input: part.input,
+            }),
+          );
+          break;
+        }
+        case 'tool-result': {
+          const pending = pendingTools.get(part.toolCallId);
+          const toolPart = createToolPart(pending?.toolName ?? part.toolName, {
+            toolCallId: part.toolCallId,
+            input: pending?.input ?? part.input,
+            output: part.output,
+          });
+          if (pending) {
+            parts[pending.index] = toolPart;
+          } else {
+            pendingTools.set(part.toolCallId, {
+              index: parts.length,
+              toolName: part.toolName,
+              toolCallId: part.toolCallId,
+              input: part.input,
+            });
+            parts.push(toolPart);
+          }
+          break;
+        }
+        case 'tool-error': {
+          const pending = pendingTools.get(part.toolCallId);
+          const toolPart = createToolPart(pending?.toolName ?? part.toolName, {
+            toolCallId: part.toolCallId,
+            input: pending?.input ?? part.input,
+            errorText: safeToolErrorMessage(part.error),
+          });
+          if (pending) {
+            parts[pending.index] = toolPart;
+          } else {
+            pendingTools.set(part.toolCallId, {
+              index: parts.length,
+              toolName: part.toolName,
+              toolCallId: part.toolCallId,
+              input: part.input,
+            });
+            parts.push(toolPart);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
+  return parts;
+}
+
+function intentForTool(toolName: string): string | undefined {
+  switch (toolName) {
+    case 'add_transaction':
+      return 'add_transaction';
+    case 'query_finances':
+      return 'query';
+    case 'manage_account':
+      return 'manage_account';
+    case 'manage_category':
+      return 'manage_category';
+    case 'transfer_funds':
+      return 'transfer_funds';
+    case 'update_transaction':
+      return 'update_transaction';
+    case 'delete_transaction':
+      return 'delete_transaction';
+    default:
+      return undefined;
+  }
+}
 
 export class ChatService {
-  async getMessages(userId: string) {
-    const rows = await db
-      .select()
-      .from(chatMessages)
-      .where(eq(chatMessages.userId, userId))
-      .orderBy(asc(chatMessages.createdAt))
-      .limit(MAX_CHAT_MESSAGES);
-    return rows.map(r => ({
-      id: r.id,
-      role: r.role,
-      content: r.content,
-      toolCalls: r.toolCalls,
-      createdAt: new Date(r.createdAt).toISOString(),
-    }));
+  async getMessages(userId: string): Promise<ChatUIMessage[]> {
+    return chatHistoryService.getMessages(userId);
   }
 
   async clearMessages(userId: string) {
-    await db.delete(chatMessages).where(eq(chatMessages.userId, userId));
-    return { success: true, message: 'Chat history cleared successfully.' };
+    return chatHistoryService.clearMessages(userId);
   }
 
   async saveMessage(
@@ -43,78 +194,10 @@ export class ChatService {
     content: string,
     toolCalls?: string,
   ) {
-    await db.insert(chatMessages).values({
-      userId,
-      role,
-      content,
-      toolCalls,
-    });
-    await this.pruneOldMessages(userId, MAX_CHAT_MESSAGES);
+    await chatHistoryService.saveMessage(userId, role, content, toolCalls);
   }
 
-  async pruneOldMessages(userId: string, keepLimit = MAX_CHAT_MESSAGES) {
-    const cutoff = await db
-      .select({ createdAt: chatMessages.createdAt })
-      .from(chatMessages)
-      .where(eq(chatMessages.userId, userId))
-      .orderBy(desc(chatMessages.createdAt))
-      .offset(keepLimit)
-      .limit(1);
-
-    if (cutoff.length > 0) {
-      await db
-        .delete(chatMessages)
-        .where(
-          and(eq(chatMessages.userId, userId), lte(chatMessages.createdAt, cutoff[0].createdAt)),
-        );
-    }
-  }
-
-  private async buildConversationHistory(
-    userId: string,
-    history?: { role: 'user' | 'assistant'; content: string }[],
-  ): Promise<ChatTurn[]> {
-    const maxPriorTurns = MAX_CHAT_MESSAGES - 1;
-
-    // Authoritative source: Database records for this user
-    const rows = await db
-      .select({ role: chatMessages.role, content: chatMessages.content })
-      .from(chatMessages)
-      .where(eq(chatMessages.userId, userId))
-      .orderBy(desc(chatMessages.createdAt))
-      .limit(maxPriorTurns);
-
-    if (rows.length > 0) {
-      return rows.reverse().map(r => ({
-        role: r.role as 'user' | 'assistant',
-        content: r.content,
-      }));
-    }
-
-    // Fallback: only if database is empty, accept sanitized client history
-    if (history && history.length > 0) {
-      return history
-        .filter(m => m.role === 'user' || m.role === 'assistant')
-        .slice(-maxPriorTurns)
-        .map(m => ({
-          role: m.role,
-          content: m.content.slice(0, 2000),
-        }));
-    }
-
-    return [];
-  }
-
-  async processChat(
-    message: string,
-    userId: string,
-    locale?: 'en' | 'id',
-    history?: { role: 'user' | 'assistant'; content: string }[],
-    timezone: string = 'Asia/Jakarta',
-  ): Promise<ChatResult> {
-    const tz = normalizeTimezone(timezone);
-    logger.info({ event: 'chat_process_started', userId, timezone: tz }, 'processing chat message');
-    const tools = buildChatTools(userId, tz);
+  private async loadPromptContext(userId: string) {
     const [categories, userAccounts] = await Promise.all([
       categoryService.getUserCategories(userId),
       financialAccountService.getByUserId(userId),
@@ -126,33 +209,41 @@ export class ChatService {
             .map(a => `- ${a.name} (${a.type})${a.isDefault ? ' [DEFAULT]' : ''}`)
             .join('\n')
         : '- Belum ada akun keuangan yang dibuat.';
+    return { categoriesInfo, accountsInfo };
+  }
 
+  async processChat(
+    message: string,
+    userId: string,
+    locale?: 'en' | 'id',
+    timezone: string = 'Asia/Jakarta',
+  ): Promise<ChatResult> {
+    const tz = normalizeTimezone(timezone);
+    logger.info({ event: 'chat_process_started', userId, timezone: tz }, 'processing chat message');
+    const tools = buildChatTools(userId, tz);
+    const [{ categoriesInfo, accountsInfo }, generation, priorMessages] = await Promise.all([
+      this.loadPromptContext(userId),
+      chatHistoryService.getGeneration(userId),
+      chatHistoryService.getModelMessages(userId, tools),
+    ]);
+
+    const turn = await chatHistoryService.startTurn(userId, generation, message);
     const start = performance.now();
     const model = env.OPENAI_MODEL;
-
-    const priorTurns = await this.buildConversationHistory(userId, history);
-    const messages: ChatTurn[] = [...priorTurns, { role: 'user', content: message }];
 
     const aiResponse = await generateText({
       model: getLanguageModel(),
       tools,
-      stopWhen: stepCountIs(3),
+      stopWhen: stepCountIs(CHAT_MAX_STEPS),
       system: getSystemPrompt(categoriesInfo, accountsInfo, locale, tz),
-      messages,
+      messages: [...priorMessages, { role: 'user', content: message }],
     });
     const durationMs = Math.round(performance.now() - start);
 
     const inputTokens = aiResponse.usage?.inputTokens ?? 0;
     const outputTokens = aiResponse.usage?.outputTokens ?? 0;
     const totalTokens = aiResponse.usage?.totalTokens ?? inputTokens + outputTokens;
-
-    metrics.recordAiGeneration({
-      model,
-      inputTokens,
-      outputTokens,
-      totalTokens,
-      durationMs,
-    });
+    metrics.recordAiGeneration({ model, inputTokens, outputTokens, totalTokens, durationMs });
 
     let intent = 'out_of_scope';
     let transactions: SavedTransaction[] | undefined;
@@ -163,43 +254,50 @@ export class ChatService {
     let transfer: SavedTransfer | undefined;
     let updatedTransaction: unknown;
     let deletedTransaction: unknown;
+    const toolErrors: ChatToolError[] = [];
 
-    if (aiResponse.toolResults && aiResponse.toolResults.length > 0) {
-      for (const res of aiResponse.toolResults) {
-        const isError =
-          typeof res.output === 'object' && res.output !== null && 'error' in res.output;
-        metrics.recordAiToolExecution(res.toolName, Boolean(isError));
-        if (res.toolName === 'add_transaction') {
-          intent = 'add_transaction';
-          const data = res.output as { savedTransactions: SavedTransaction[] };
-          transactions = data.savedTransactions;
-        } else if (res.toolName === 'query_finances') {
-          intent = 'query';
-          queryResult = res.output;
-        } else if (res.toolName === 'manage_account') {
-          intent = 'manage_account';
-          const data = res.output as { account?: unknown; accounts?: unknown[] };
-          account = data.account;
-          accounts = data.accounts;
-        } else if (res.toolName === 'manage_category') {
-          intent = 'manage_category';
-          categoriesData = res.output;
-        } else if (res.toolName === 'transfer_funds') {
-          intent = 'transfer_funds';
-          const data = res.output as { transfer: SavedTransfer };
-          transfer = data.transfer;
-          transactions = data.transfer.transactions;
-        } else if (res.toolName === 'update_transaction') {
-          intent = 'update_transaction';
-          const data = res.output as { updatedTransaction?: unknown };
-          updatedTransaction = data.updatedTransaction;
-        } else if (res.toolName === 'delete_transaction') {
-          intent = 'delete_transaction';
-          const data = res.output as { deletedTransaction?: unknown };
-          deletedTransaction = data.deletedTransaction;
-        }
+    const contentParts = aiResponse.steps.flatMap(step => step.content);
+    for (const part of contentParts) {
+      if (part.type === 'tool-error') {
+        metrics.recordAiToolExecution(part.toolName, true);
+        toolErrors.push({
+          toolName: part.toolName,
+          toolCallId: part.toolCallId,
+          message: safeToolErrorMessage(part.error),
+        });
+        intent = intentForTool(part.toolName) ?? intent;
+        continue;
+      }
+      if (part.type !== 'tool-result') continue;
+
+      metrics.recordAiToolExecution(part.toolName, false);
+      const mappedIntent = intentForTool(part.toolName);
+      if (mappedIntent) intent = mappedIntent;
+
+      if (part.toolName === 'add_transaction') {
+        const data = part.output as { savedTransactions: SavedTransaction[] };
+        transactions = data.savedTransactions;
+      } else if (part.toolName === 'query_finances') {
+        queryResult = part.output;
+      } else if (part.toolName === 'manage_account') {
+        const data = part.output as { account?: unknown; accounts?: unknown[] };
+        account = data.account;
+        accounts = data.accounts;
+      } else if (part.toolName === 'manage_category') {
+        categoriesData = part.output;
+      } else if (part.toolName === 'transfer_funds') {
+        const data = part.output as { transfer: SavedTransfer };
+        transfer = data.transfer;
+        transactions = data.transfer.transactions;
+      } else if (part.toolName === 'update_transaction') {
+        const data = part.output as { updatedTransaction?: unknown };
+        updatedTransaction = data.updatedTransaction;
+      } else if (part.toolName === 'delete_transaction') {
+        const data = part.output as { deletedTransaction?: unknown };
+        deletedTransaction = data.deletedTransaction;
       }
     }
+
     logger.info(
       {
         event: 'ai_chat_completed',
@@ -207,20 +305,17 @@ export class ChatService {
         model,
         intent,
         durationMs,
-        tokens: {
-          input: inputTokens,
-          output: outputTokens,
-          total: totalTokens,
-        },
+        tokens: { input: inputTokens, output: outputTokens, total: totalTokens },
       },
       `AI chat processed: intent=${intent} tokens=${totalTokens} duration=${durationMs}ms`,
     );
 
     try {
-      await this.saveMessage(userId, 'user', message);
-      if (aiResponse.text) {
-        await this.saveMessage(userId, 'assistant', aiResponse.text);
-      }
+      const assistantParts = buildAssistantPartsFromSteps(aiResponse.steps);
+      await chatHistoryService.saveAssistantTurn(userId, generation, turn.turnId, {
+        id: crypto.randomUUID(),
+        parts: assistantParts,
+      });
     } catch (err) {
       logger.error({ event: 'chat_save_failed', userId, err }, 'failed to persist chat message');
     }
@@ -236,6 +331,7 @@ export class ChatService {
       transfer,
       updatedTransaction,
       deletedTransaction,
+      ...(toolErrors.length > 0 ? { toolErrors } : {}),
     };
   }
 
@@ -243,70 +339,70 @@ export class ChatService {
     message: string,
     userId: string,
     locale?: 'en' | 'id',
-    history?: { role: 'user' | 'assistant'; content: string }[],
     timezone: string = 'Asia/Jakarta',
+    abortSignal?: AbortSignal,
   ): Promise<Response> {
     const tz = normalizeTimezone(timezone);
     logger.info({ event: 'chat_stream_started', userId, timezone: tz }, 'streaming chat message');
     const tools = buildChatTools(userId, tz);
-    const [categories, userAccounts] = await Promise.all([
-      categoryService.getUserCategories(userId),
-      financialAccountService.getByUserId(userId),
+    const [{ categoriesInfo, accountsInfo }, generation, priorMessages] = await Promise.all([
+      this.loadPromptContext(userId),
+      chatHistoryService.getGeneration(userId),
+      chatHistoryService.getModelMessages(userId, tools),
     ]);
-    const categoriesInfo = categories.map(c => `- ${c.name} (${c.label})`).join('\n');
-    const accountsInfo =
-      userAccounts.length > 0
-        ? userAccounts
-            .map(a => `- ${a.name} (${a.type})${a.isDefault ? ' [DEFAULT]' : ''}`)
-            .join('\n')
-        : '- Belum ada akun keuangan yang dibuat.';
 
+    const turn = await chatHistoryService.startTurn(userId, generation, message);
     const start = performance.now();
     const model = env.OPENAI_MODEL;
 
-    const priorTurns = await this.buildConversationHistory(userId, history);
-    const messages: ChatTurn[] = [...priorTurns, { role: 'user', content: message }];
-
-    return streamText({
+    const result = streamText({
       model: getLanguageModel(),
       tools,
-      stopWhen: stepCountIs(3),
+      stopWhen: stepCountIs(CHAT_MAX_STEPS),
       system: getSystemPrompt(categoriesInfo, accountsInfo, locale, tz),
-      messages,
+      messages: [...priorMessages, { role: 'user', content: message }],
+      abortSignal,
       onError({ error }) {
         logger.error(
           { event: 'ai_stream_failed', userId, model, err: error },
           'AI chat stream interrupted',
         );
       },
-      onFinish: async ({ usage, text }) => {
+      onEnd(event) {
         const durationMs = Math.round(performance.now() - start);
-        const inputTokens = usage?.inputTokens ?? 0;
-        const outputTokens = usage?.outputTokens ?? 0;
-        const totalTokens = usage?.totalTokens ?? inputTokens + outputTokens;
-        metrics.recordAiGeneration({
-          model,
-          inputTokens,
-          outputTokens,
-          totalTokens,
-          durationMs,
-        });
+        const inputTokens = event.usage?.inputTokens ?? 0;
+        const outputTokens = event.usage?.outputTokens ?? 0;
+        const totalTokens = event.usage?.totalTokens ?? inputTokens + outputTokens;
+        metrics.recordAiGeneration({ model, inputTokens, outputTokens, totalTokens, durationMs });
         logger.info(
           {
             event: 'ai_stream_finished',
             userId,
             model,
             durationMs,
-            tokens: usage,
+            tokens: event.usage,
           },
           `AI chat stream completed in ${durationMs}ms`,
         );
+      },
+    });
 
+    return result.toUIMessageStreamResponse({
+      generateMessageId: () => crypto.randomUUID(),
+      onError(error) {
+        if (error instanceof BadRequestError) return error.message;
+        logger.error(
+          { event: 'ai_ui_stream_error', userId, model, err: error },
+          'AI chat UI stream error',
+        );
+        return 'Something went wrong while generating a response.';
+      },
+      onEnd: async ({ responseMessage }) => {
         try {
-          await this.saveMessage(userId, 'user', message);
-          if (text) {
-            await this.saveMessage(userId, 'assistant', text);
-          }
+          await chatHistoryService.saveAssistantTurn(userId, generation, turn.turnId, {
+            id: responseMessage.id || crypto.randomUUID(),
+            parts: responseMessage.parts,
+          });
         } catch (err) {
           logger.error(
             { event: 'chat_stream_save_failed', userId, err },
@@ -314,7 +410,7 @@ export class ChatService {
           );
         }
       },
-    }).toUIMessageStreamResponse();
+    });
   }
 }
 

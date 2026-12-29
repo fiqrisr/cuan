@@ -4,15 +4,6 @@ export const CreateChatRequestDto = t.Object({
   message: t.String({ minLength: 1, maxLength: 2000 }),
   locale: t.Optional(t.Union([t.Literal('en'), t.Literal('id')])),
   timezone: t.Optional(t.String({ maxLength: 100 })),
-  history: t.Optional(
-    t.Array(
-      t.Object({
-        role: t.Union([t.Literal('user'), t.Literal('assistant')]),
-        content: t.String({ minLength: 1, maxLength: 2000 }),
-      }),
-      { maxItems: 30 },
-    ),
-  ),
 });
 
 export type CreateChatRequest = typeof CreateChatRequestDto.static;
@@ -29,6 +20,15 @@ export const CreateChatResponseDto = t.Object({
     transfer: t.Optional(t.Any()),
     updatedTransaction: t.Optional(t.Any()),
     deletedTransaction: t.Optional(t.Any()),
+    toolErrors: t.Optional(
+      t.Array(
+        t.Object({
+          toolName: t.String(),
+          toolCallId: t.String(),
+          message: t.String(),
+        }),
+      ),
+    ),
   }),
 });
 
@@ -37,9 +37,7 @@ export type CreateChatResponse = typeof CreateChatResponseDto.static;
 export const ChatMessageDto = t.Object({
   id: t.String(),
   role: t.Union([t.Literal('user'), t.Literal('assistant'), t.Literal('system')]),
-  content: t.String(),
-  toolCalls: t.Optional(t.Nullable(t.String())),
-  createdAt: t.String(),
+  parts: t.Array(t.Any()),
 });
 
 export const GetChatMessagesResponseDto = t.Object({

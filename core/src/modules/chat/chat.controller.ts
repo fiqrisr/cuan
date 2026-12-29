@@ -39,13 +39,7 @@ export const chatController = new Elysia({ prefix: '/api/chat' })
     '/',
     async ({ body, headers, user, set }) => {
       const timezone = body.timezone || headers['x-timezone'];
-      const result = await chatService.processChat(
-        body.message,
-        user.id,
-        body.locale,
-        body.history,
-        timezone,
-      );
+      const result = await chatService.processChat(body.message, user.id, body.locale, timezone);
       set.status = result.transactions?.length ? 201 : 200;
       return { data: result };
     },
@@ -60,9 +54,9 @@ export const chatController = new Elysia({ prefix: '/api/chat' })
   )
   .post(
     '/stream',
-    async ({ body, headers, user }) => {
+    async ({ body, headers, user, request }) => {
       const timezone = body.timezone || headers['x-timezone'];
-      return chatService.streamChat(body.message, user.id, body.locale, body.history, timezone);
+      return chatService.streamChat(body.message, user.id, body.locale, timezone, request.signal);
     },
     {
       auth: true,

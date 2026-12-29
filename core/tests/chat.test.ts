@@ -5,54 +5,203 @@ type MockResponse = {
   toolToCall?: string;
   args?: unknown;
   text: string;
+  abortedParts?: unknown[];
+};
+
+type MockTool = {
+  execute?: (args: unknown) => Promise<unknown>;
 };
 
 let currentMockResponse: MockResponse | null = null;
 
 mock.module('ai', () => ({
-  generateText: async (options: {
-    tools: Record<string, { execute: (args: unknown) => Promise<unknown> }>;
-  }) => {
+  generateText: async (options: { tools: Record<string, MockTool> }) => {
     const { tools } = options;
     const config = currentMockResponse;
     if (!config) throw new Error('Mock response not set');
 
-    let result = null;
-    if (config.toolToCall && tools[config.toolToCall]) {
-      result = await tools[config.toolToCall].execute(config.args);
+    let toolContentPart: unknown = null;
+    if (config.toolToCall && tools[config.toolToCall]?.execute) {
+      try {
+        const output = await tools[config.toolToCall].execute?.(config.args);
+        toolContentPart = {
+          type: 'tool-result',
+          toolName: config.toolToCall,
+          toolCallId: 'call-1',
+          input: config.args,
+          output,
+        };
+      } catch (error) {
+        toolContentPart = {
+          type: 'tool-error',
+          toolName: config.toolToCall,
+          toolCallId: 'call-1',
+          input: config.args,
+          error,
+        };
+      }
     }
+
+    const steps: Array<{ content: unknown[] }> = [];
+    if (toolContentPart) steps.push({ content: [toolContentPart] });
+    if (config.text) steps.push({ content: [{ type: 'text', text: config.text }] });
+    if (steps.length === 0) steps.push({ content: [] });
+
     return {
       text: config.text,
-      toolResults: config.toolToCall ? [{ toolName: config.toolToCall, output: result }] : [],
-      steps: [],
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      steps,
     };
   },
-  streamText: () => ({
-    toUIMessageStreamResponse: () => {
+  streamText: (options: { tools: Record<string, MockTool> }) => ({
+    toUIMessageStreamResponse: (streamOptions?: {
+      generateMessageId?: () => string;
+      onError?: (error: unknown) => string;
+      onEnd?: (event: {
+        isAborted: boolean;
+        responseMessage: { id: string; role: string; parts: unknown[] };
+      }) => PromiseLike<void> | void;
+    }) => {
       const encoder = new TextEncoder();
-      return new Response(
-        new ReadableStream({
-          start(controller) {
-            const events = [
-              { type: 'start' },
-              { type: 'start-step' },
-              { type: 'reasoning-start', id: 'r1' },
-              { type: 'reasoning-delta', id: 'r1', delta: 'Thinking about the answer.' },
-              { type: 'reasoning-end', id: 'r1' },
-              { type: 'text-delta', id: 't1', delta: 'Hello!' },
-              { type: 'finish' },
-            ];
-            for (const event of events) {
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
-            }
+      const messageId = streamOptions?.generateMessageId?.() ?? 'assistant-mock';
+      const defaultEvents = [
+        { type: 'start' },
+        { type: 'start-step' },
+        { type: 'reasoning-start', id: 'r1' },
+        { type: 'reasoning-delta', id: 'r1', delta: 'Thinking about the answer.' },
+        { type: 'reasoning-end', id: 'r1' },
+        { type: 'text-delta', id: 't1', delta: 'Hello!' },
+        { type: 'finish' },
+      ];
+      const defaultParts = [
+        { type: 'step-start' },
+        { type: 'reasoning', text: 'Thinking about the answer.' },
+        { type: 'text', text: 'Hello!' },
+      ];
+
+      const prepare = async () => {
+        const config = currentMockResponse;
+        if (!config) {
+          return { events: defaultEvents, parts: defaultParts };
+        }
+
+        const events: unknown[] = [{ type: 'start' }, { type: 'start-step' }];
+        const parts: unknown[] = [{ type: 'step-start' }];
+
+        if (config.toolToCall && options.tools[config.toolToCall]?.execute) {
+          const toolName = config.toolToCall;
+          const toolCallId = 'call-1';
+          events.push({ type: 'tool-input-start', toolCallId, toolName });
+          try {
+            const output = await options.tools[toolName].execute?.(config.args);
+            events.push({
+              type: 'tool-input-available',
+              toolCallId,
+              toolName,
+              input: config.args,
+            });
+            events.push({ type: 'tool-output-available', toolCallId, output });
+            parts.push({
+              type: `tool-${toolName}`,
+              toolCallId,
+              state: 'output-available',
+              input: config.args,
+              output,
+            });
+          } catch (error) {
+            const errorText = error instanceof Error ? error.message : 'Tool failed';
+            events.push({ type: 'tool-output-error', toolCallId, errorText });
+            parts.push({
+              type: `tool-${toolName}`,
+              toolCallId,
+              state: 'output-error',
+              input: config.args,
+              errorText,
+            });
+          }
+        } else {
+          events.push(
+            { type: 'reasoning-start', id: 'r1' },
+            { type: 'reasoning-delta', id: 'r1', delta: 'Thinking about the answer.' },
+            { type: 'reasoning-end', id: 'r1' },
+          );
+          parts.push({ type: 'reasoning', text: 'Thinking about the answer.' });
+        }
+
+        if (config.text) {
+          events.push({ type: 'text-delta', id: 't1', delta: config.text });
+          parts.push({ type: 'text', text: config.text });
+        }
+        events.push({ type: 'finish' });
+        return { events, parts };
+      };
+
+      let built: Promise<{ events: unknown[]; parts: unknown[] }> | null = null;
+      let events: unknown[] = [];
+      let parts: unknown[] = [];
+      let index = 0;
+      let ended = false;
+
+      const stream = new ReadableStream({
+        async pull(controller) {
+          if (!built) {
+            built = prepare();
+            const prepared = await built;
+            events = prepared.events;
+            parts = prepared.parts;
+          }
+          if (index < events.length) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(events[index])}\n\n`));
+            index++;
+            return;
+          }
+          if (!ended) {
+            ended = true;
+            await streamOptions?.onEnd?.({
+              isAborted: false,
+              responseMessage: { id: messageId, role: 'assistant', parts },
+            });
             controller.enqueue(encoder.encode('data: [DONE]\n\n'));
             controller.close();
-          },
-        }),
-        { headers: { 'Content-Type': 'text/event-stream' } },
-      );
+          }
+        },
+        async cancel() {
+          if (!built) {
+            built = prepare();
+            const prepared = await built;
+            events = prepared.events;
+            parts = prepared.parts;
+          }
+          if (!ended) {
+            ended = true;
+            await streamOptions?.onEnd?.({
+              isAborted: true,
+              responseMessage: {
+                id: messageId,
+                role: 'assistant',
+                parts: currentMockResponse?.abortedParts ?? parts.slice(0, 1),
+              },
+            });
+          }
+        },
+      });
+
+      return new Response(stream, {
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
     },
   }),
+  stepCountIs: () => () => false,
+  convertToModelMessages: async (
+    messages: Array<{ role: string; parts: Array<{ type: string; text?: string }> }>,
+  ) =>
+    messages.map(message => ({
+      role: message.role,
+      content: message.parts
+        .filter(part => part.type === 'text')
+        .map(part => part.text ?? '')
+        .join(''),
+    })),
   tool: (c: unknown) => c,
 }));
 
@@ -61,6 +210,7 @@ import { db } from '@/db';
 import {
   account,
   categories,
+  chatHistoryState,
   chatMessages,
   financialAccounts,
   session,
@@ -73,6 +223,7 @@ import type { ChatResponse } from '@/modules/chat/chat.service';
 
 async function clearDatabase(): Promise<void> {
   await db.delete(chatMessages);
+  await db.delete(chatHistoryState);
   await db.delete(transactions);
   await db.delete(financialAccounts);
   await db.delete(categories);
@@ -436,6 +587,68 @@ describe('POST /api/chat', () => {
     expect(body.data.transactions?.[0].description).toBe('Buku pemrograman Python');
   });
 
+  it('keeps tool results when the final step has no text', async () => {
+    currentMockResponse = {
+      toolToCall: 'add_transaction',
+      args: {
+        transactions: [
+          {
+            type: 'expense',
+            amount: 20000,
+            currency: 'IDR',
+            category: 'food-beverage',
+            description: 'Coffee',
+            date: '2026-06-25T08:00:00.000Z',
+          },
+        ],
+      },
+      text: '',
+    };
+
+    const cookies = await signUpAndGetCookies(`chat-step-limit-${Date.now()}@example.com`);
+    await createAccount(cookies, 'Cash');
+
+    const response = await chat(cookies, 'kopi 20k');
+
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as ChatResponse;
+    expect(body.data.intent).toBe('add_transaction');
+    expect(body.data.transactions?.length).toBe(1);
+    expect(body.data.reply).toBe('');
+  });
+
+  it('reports tool errors without aborting the turn', async () => {
+    currentMockResponse = {
+      toolToCall: 'add_transaction',
+      args: {
+        transactions: [
+          {
+            type: 'expense',
+            amount: 20000,
+            currency: 'IDR',
+            category: 'missing-category',
+            description: 'Coffee',
+            date: '2026-06-25T08:00:00.000Z',
+          },
+        ],
+      },
+      text: 'Kategori tidak ditemukan.',
+    };
+
+    const cookies = await signUpAndGetCookies(`chat-tool-error-${Date.now()}@example.com`);
+    await createAccount(cookies, 'Cash');
+
+    const response = await chat(cookies, 'kopi 20k');
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as ChatResponse;
+    expect(body.data.intent).toBe('add_transaction');
+    expect(body.data.transactions).toBeUndefined();
+    expect(body.data.toolErrors?.[0].toolName).toBe('add_transaction');
+    expect(body.data.toolErrors?.[0].message).toContain("Category 'missing-category' not found");
+    expect(body.data.reply).toContain('Kategori tidak ditemukan');
+  });
+
   it('returns 401 without auth', async () => {
     const response = await app.handle(
       new Request('http://localhost/api/chat', {
@@ -455,7 +668,16 @@ describe('POST /api/chat/stream', () => {
   });
   afterEach(clearDatabase);
 
-  it('returns SSE stream with reasoning and text deltas', async () => {
+  async function getHistory(cookies: string) {
+    const res = await app.handle(
+      new Request('http://localhost/api/chat/messages', {
+        headers: { Cookie: cookies },
+      }),
+    );
+    return (await res.json()) as { data: Array<{ role: string; parts: unknown[] }> };
+  }
+
+  it('returns SSE stream with reasoning and text deltas and persists parts', async () => {
     const cookies = await signUpAndGetCookies(`chat-stream-${Date.now()}@example.com`);
 
     const response = await chatStream(cookies, 'hello');
@@ -469,6 +691,133 @@ describe('POST /api/chat/stream', () => {
     expect(body).toContain('"type":"reasoning-delta"');
     expect(body).toContain('"type":"text-delta"');
     expect(body).toContain('data: [DONE]');
+
+    const history = await getHistory(cookies);
+    expect(history.data.length).toBe(2);
+    expect(history.data[1].role).toBe('assistant');
+    expect(history.data[1].parts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'reasoning', text: 'Thinking about the answer.' }),
+        expect.objectContaining({ type: 'text', text: 'Hello!' }),
+      ]),
+    );
+  });
+
+  it('streams and persists a tool-only turn with no assistant text', async () => {
+    currentMockResponse = {
+      toolToCall: 'add_transaction',
+      args: {
+        transactions: [
+          {
+            type: 'expense',
+            amount: 20000,
+            currency: 'IDR',
+            category: 'food-beverage',
+            description: 'Coffee',
+            date: '2026-06-25T08:00:00.000Z',
+          },
+        ],
+      },
+      text: '',
+    };
+
+    const cookies = await signUpAndGetCookies(`chat-stream-tool-${Date.now()}@example.com`);
+    await createAccount(cookies, 'Cash');
+
+    const response = await chatStream(cookies, 'kopi 20k');
+    const body = await response.text();
+
+    expect(response.status).toBe(200);
+    expect(body).toContain('"type":"tool-input-start"');
+    expect(body).toContain('"type":"tool-output-available"');
+
+    const history = await getHistory(cookies);
+    expect(history.data.length).toBe(2);
+    expect(history.data[1].parts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'tool-add_transaction', state: 'output-available' }),
+      ]),
+    );
+    expect(await db.query.transactions.findMany()).toHaveLength(1);
+  });
+
+  it('streams tool errors, persists the error part, and keeps the turn', async () => {
+    currentMockResponse = {
+      toolToCall: 'add_transaction',
+      args: {
+        transactions: [
+          {
+            type: 'expense',
+            amount: 20000,
+            currency: 'IDR',
+            category: 'missing-category',
+            description: 'Coffee',
+            date: '2026-06-25T08:00:00.000Z',
+          },
+        ],
+      },
+      text: '',
+    };
+
+    const cookies = await signUpAndGetCookies(`chat-stream-tool-error-${Date.now()}@example.com`);
+    await createAccount(cookies, 'Cash');
+
+    const response = await chatStream(cookies, 'kopi 20k');
+    const body = await response.text();
+
+    expect(body).toContain('"type":"tool-output-error"');
+    expect(body).toContain("Category 'missing-category' not found");
+
+    const history = await getHistory(cookies);
+    expect(history.data.length).toBe(2);
+    expect(history.data[1].parts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'tool-add_transaction',
+          state: 'output-error',
+          errorText: "Category 'missing-category' not found.",
+        }),
+      ]),
+    );
+  });
+
+  it('persists partial assistant output when the stream is cancelled', async () => {
+    currentMockResponse = {
+      text: 'Full reply',
+      abortedParts: [{ type: 'text', text: 'Partial reply' }],
+    };
+    const cookies = await signUpAndGetCookies(`chat-stream-abort-${Date.now()}@example.com`);
+    await createAccount(cookies, 'Cash');
+
+    const response = await chatStream(cookies, 'hello');
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error('Missing response body');
+    await reader.read();
+    await reader.cancel();
+
+    const history = await getHistory(cookies);
+    expect(history.data.length).toBe(2);
+    expect(history.data[1].parts).toEqual([{ type: 'text', text: 'Partial reply' }]);
+  });
+
+  it('does not persist a late assistant save after chat is cleared', async () => {
+    currentMockResponse = { text: 'Late reply' };
+    const cookies = await signUpAndGetCookies(`chat-stream-clear-${Date.now()}@example.com`);
+    await createAccount(cookies, 'Cash');
+
+    const response = await chatStream(cookies, 'hello');
+    const clearRes = await app.handle(
+      new Request('http://localhost/api/chat/messages', {
+        method: 'DELETE',
+        headers: { Cookie: cookies },
+      }),
+    );
+    expect(clearRes.status).toBe(200);
+
+    await response.text();
+
+    const history = await getHistory(cookies);
+    expect(history.data).toEqual([]);
   });
 
   it('returns 401 without auth', async () => {

@@ -1,5 +1,7 @@
-import { tool } from 'ai';
+import { type ToolSet, tool } from 'ai';
 import { z } from 'zod';
+import { BadRequestError } from '@/lib/error';
+import { logger } from '@/lib/logger';
 import {
   deleteTransactionSchema,
   extractedTransactionSchema,
@@ -50,48 +52,72 @@ const manageCategoryParams = z.object({
   newName: z.string().optional().describe('New name for the category (if renaming)'),
 });
 
-export const buildChatTools = (userId: string, timezone: string = 'Asia/Jakarta') => ({
-  add_transaction: tool({
-    description: 'Record one or more transactions (expenses or income).',
-    inputSchema: addTransactionParams,
-    execute: async (args: z.infer<typeof addTransactionParams>) =>
-      handleAddTransaction(args.transactions, userId, timezone),
-  }),
-  query_finances: tool({
-    description: 'Query existing transactions to answer user questions about their finances.',
-    inputSchema: queryParams,
-    execute: async (args: z.infer<typeof queryParams>) =>
-      handleQuery(args.queryType, args.filters, userId, timezone),
-  }),
-  manage_account: tool({
-    description: 'Manage financial accounts (create, set default, list).',
-    inputSchema: manageAccountParams,
-    execute: async (args: z.infer<typeof manageAccountParams>) => handleManageAccount(args, userId),
-  }),
-  manage_category: tool({
-    description: 'Manage custom transaction categories (create, rename, list).',
-    inputSchema: manageCategoryParams,
-    execute: async (args: z.infer<typeof manageCategoryParams>) =>
-      handleManageCategory(args, userId),
-  }),
-  transfer_funds: tool({
-    description: 'Transfer funds between two financial accounts.',
-    inputSchema: transferFundsSchema,
-    execute: async (args: z.infer<typeof transferFundsSchema>) =>
-      handleTransferFunds(args, userId, timezone),
-  }),
-  update_transaction: tool({
-    description:
-      "Update or correct an existing transaction (e.g., mistyped amount, category, account, or description). Can target a specific transaction ID or the user's most recent transaction.",
-    inputSchema: updateTransactionSchema,
-    execute: async (args: z.infer<typeof updateTransactionSchema>) =>
-      handleUpdateTransaction(args, userId, timezone),
-  }),
-  delete_transaction: tool({
-    description:
-      'Delete or cancel a recorded transaction (e.g. user says "cancel that", "delete last expense", "undo"). Can target a specific transaction ID or the user\'s most recent transaction.',
-    inputSchema: deleteTransactionSchema,
-    execute: async (args: z.infer<typeof deleteTransactionSchema>) =>
-      handleDeleteTransaction(args, userId),
-  }),
-});
+async function runTool<TArgs>(
+  toolName: string,
+  args: TArgs,
+  run: (args: TArgs) => Promise<unknown>,
+): Promise<unknown> {
+  try {
+    return await run(args);
+  } catch (error) {
+    if (error instanceof BadRequestError) {
+      throw error;
+    }
+    logger.error(
+      { event: 'ai_tool_execution_failed', toolName, err: error },
+      'tool execution failed',
+    );
+    throw new BadRequestError('Unable to complete that action. Please try again.');
+  }
+}
+
+export function buildChatTools(userId: string, timezone: string = 'Asia/Jakarta'): ToolSet {
+  return {
+    add_transaction: tool({
+      description: 'Record one or more transactions (expenses or income).',
+      inputSchema: addTransactionParams,
+      execute: async (args: z.infer<typeof addTransactionParams>) =>
+        runTool('add_transaction', args, a =>
+          handleAddTransaction(a.transactions, userId, timezone),
+        ),
+    }),
+    query_finances: tool({
+      description: 'Query existing transactions to answer user questions about their finances.',
+      inputSchema: queryParams,
+      execute: async (args: z.infer<typeof queryParams>) =>
+        runTool('query_finances', args, a => handleQuery(a.queryType, a.filters, userId, timezone)),
+    }),
+    manage_account: tool({
+      description: 'Manage financial accounts (create, set default, list).',
+      inputSchema: manageAccountParams,
+      execute: async (args: z.infer<typeof manageAccountParams>) =>
+        runTool('manage_account', args, a => handleManageAccount(a, userId)),
+    }),
+    manage_category: tool({
+      description: 'Manage custom transaction categories (create, rename, list).',
+      inputSchema: manageCategoryParams,
+      execute: async (args: z.infer<typeof manageCategoryParams>) =>
+        runTool('manage_category', args, a => handleManageCategory(a, userId)),
+    }),
+    transfer_funds: tool({
+      description: 'Transfer funds between two financial accounts.',
+      inputSchema: transferFundsSchema,
+      execute: async (args: z.infer<typeof transferFundsSchema>) =>
+        runTool('transfer_funds', args, a => handleTransferFunds(a, userId, timezone)),
+    }),
+    update_transaction: tool({
+      description:
+        "Update or correct an existing transaction (e.g., mistyped amount, category, account, or description). Can target a specific transaction ID or the user's most recent transaction.",
+      inputSchema: updateTransactionSchema,
+      execute: async (args: z.infer<typeof updateTransactionSchema>) =>
+        runTool('update_transaction', args, a => handleUpdateTransaction(a, userId, timezone)),
+    }),
+    delete_transaction: tool({
+      description:
+        'Delete or cancel a recorded transaction (e.g. user says "cancel that", "delete last expense", "undo"). Can target a specific transaction ID or the user\'s most recent transaction.',
+      inputSchema: deleteTransactionSchema,
+      execute: async (args: z.infer<typeof deleteTransactionSchema>) =>
+        runTool('delete_transaction', args, a => handleDeleteTransaction(a, userId)),
+    }),
+  };
+}

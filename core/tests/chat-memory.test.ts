@@ -14,9 +14,17 @@ import {
 } from '@/db/schema';
 import { auth } from '@/modules/auth';
 import { chatService } from '@/modules/chat/chat.service';
+import type { ChatUIMessage } from '@/modules/chat/chat.types';
 import { handleAddTransaction } from '@/modules/chat/handlers/add-transaction.handler';
 import { handleDeleteTransaction } from '@/modules/chat/handlers/delete-transaction.handler';
 import { handleUpdateTransaction } from '@/modules/chat/handlers/update-transaction.handler';
+
+function textOf(message: ChatUIMessage): string {
+  return message.parts
+    .filter(part => part.type === 'text')
+    .map(part => part.text)
+    .join('');
+}
 
 async function clearDatabase(): Promise<void> {
   await db.delete(chatMessages);
@@ -286,12 +294,14 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
       );
 
       expect(res.status).toBe(200);
-      const json = (await res.json()) as { data: { role: string; content: string }[] };
+      const json = (await res.json()) as {
+        data: { role: string; parts: Array<{ type: string; text?: string }> }[];
+      };
       expect(json.data.length).toBe(2);
       expect(json.data[0].role).toBe('user');
-      expect(json.data[0].content).toBe('Hello assistant');
+      expect(json.data[0].parts).toEqual([{ type: 'text', text: 'Hello assistant' }]);
       expect(json.data[1].role).toBe('assistant');
-      expect(json.data[1].content).toBe('Hello! How can I help?');
+      expect(json.data[1].parts).toEqual([{ type: 'text', text: 'Hello! How can I help?' }]);
     });
 
     it('clears messages via DELETE /api/chat/messages', async () => {
@@ -332,46 +342,27 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
       expect(messages.length).toBe(15);
 
       // The oldest 5 messages (1 to 5) should have been pruned; message 20 must be present
-      const contents = messages.map(m => m.content);
+      const contents = messages.map(textOf);
       expect(contents).toContain('Message number 20');
       expect(contents).not.toContain('Message number 1');
       expect(contents).not.toContain('Message number 5');
     });
 
-    it('limits conversation history to max 14 prior turns (15 total with user message)', async () => {
+    it('trims oldest complete turns within the message budget', async () => {
       const { userId } = await signUpAndGetCookies('history-limit-test@example.com');
-      const anyChatService = chatService as unknown as {
-        buildConversationHistory: (
-          userId: string,
-          history?: { role: 'user' | 'assistant'; content: string }[],
-        ) => Promise<{ role: string; content: string }[]>;
-      };
 
-      // Test with history array > 15 items
-      const clientHistory: { role: 'user' | 'assistant'; content: string }[] = [];
-      for (let i = 1; i <= 20; i++) {
-        clientHistory.push({
-          role: i % 2 === 1 ? 'user' : 'assistant',
-          content: `History turn ${i}`,
-        });
-      }
-      const builtFromHistory = await anyChatService.buildConversationHistory(userId, clientHistory);
-      expect(builtFromHistory.length).toBe(14);
-      expect(builtFromHistory[0].content).toBe('History turn 7');
-      expect(builtFromHistory[13].content).toBe('History turn 20');
-
-      // Test with database rows
-      for (let i = 1; i <= 15; i++) {
+      for (let i = 1; i <= 16; i++) {
         await chatService.saveMessage(
           userId,
           i % 2 === 1 ? 'user' : 'assistant',
           `DB message ${i}`,
         );
       }
-      const builtFromDb = await anyChatService.buildConversationHistory(userId);
-      expect(builtFromDb.length).toBe(14);
-      expect(builtFromDb[0].content).toBe('DB message 2');
-      expect(builtFromDb[13].content).toBe('DB message 15');
+
+      const messages = await chatService.getMessages(userId);
+      expect(messages.length).toBe(14);
+      expect(textOf(messages[0])).toBe('DB message 3');
+      expect(textOf(messages[13])).toBe('DB message 16');
     });
   });
 });
