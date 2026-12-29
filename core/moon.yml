@@ -40,7 +40,7 @@ tasks:
   test:
     command: "bash scripts/test-with-db.sh"
     env:
-      OPENMODEL_BASE_URL: "http://localhost:3999"
+      OPENAI_BASE_URL: "http://localhost:3999"
     inputs:
       - "src/**/*"
       - "scripts/test-with-db.sh"

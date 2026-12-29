@@ -8,7 +8,7 @@
     "dev": "wrangler dev",
     "build": "wrangler deploy --dry-run --outdir dist",
     "typecheck": "tsc --noEmit",
-    "test": "OPENMODEL_BASE_URL=http://localhost:3999 bash scripts/test-with-db.sh",
+    "test": "OPENAI_BASE_URL=http://localhost:3999 bash scripts/test-with-db.sh",
     "db:reset": "bash scripts/reset-dev-db.sh",
     "db:reset:remote": "bash scripts/reset-remote-db.sh",
     "db:seed": "bun run scripts/seed.ts",
@@ -19,8 +19,6 @@
     "db:migrate:remote": "wrangler d1 migrations apply cuan --remote"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "^3.0.86",
-    "@ai-sdk/google": "^3.0.0",
     "@ai-sdk/openai": "^3.0.74",
     "@cuan/elysia-logger": "workspace:*",
     "@cuan/elysia-rate-limiter": "workspace:*",

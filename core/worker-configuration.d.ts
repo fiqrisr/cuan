@@ -12,12 +12,9 @@ interface __BaseEnv_Env {
   CLOUDFLARE_DATABASE_ID: string;
   CLOUDFLARE_API_TOKEN: string;
   CLOUDFLARE_D1_TOKEN: string;
-  AI_PROVIDER: string;
-  OPENMODEL_API_KEY: string;
-  OPENMODEL_BASE_URL: string;
-  OPENMODEL_MODEL: string;
-  GEMINI_API_KEY: string;
-  GEMINI_MODEL: string;
+  OPENAI_API_KEY: string;
+  OPENAI_BASE_URL: string;
+  OPENAI_MODEL: string;
 }
 declare namespace Cloudflare {
   interface GlobalProps {
@@ -43,12 +40,9 @@ declare namespace NodeJS {
         | 'CLOUDFLARE_DATABASE_ID'
         | 'CLOUDFLARE_API_TOKEN'
         | 'CLOUDFLARE_D1_TOKEN'
-        | 'AI_PROVIDER'
-        | 'OPENMODEL_API_KEY'
-        | 'OPENMODEL_BASE_URL'
-        | 'OPENMODEL_MODEL'
-        | 'GEMINI_API_KEY'
-        | 'GEMINI_MODEL'
+        | 'OPENAI_API_KEY'
+        | 'OPENAI_BASE_URL'
+        | 'OPENAI_MODEL'
       >
     > {}
 }

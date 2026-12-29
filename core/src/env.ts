@@ -17,35 +17,12 @@ const commonEnvSchema = z.object({
   CLOUDFLARE_D1_TOKEN: z.string().min(1),
 });
 
-const openmodelEnvSchema = z.object({
+const envSchema = z.object({
   ...commonEnvSchema.shape,
-  AI_PROVIDER: z.literal('openmodel'),
-  OPENMODEL_API_KEY: z.string().min(1),
-  OPENMODEL_BASE_URL: z.url().min(1),
-  OPENMODEL_MODEL: z.string().min(1),
-  GEMINI_API_KEY: z.string().min(1).optional(),
-  GEMINI_MODEL: z.string().min(1).optional(),
+  OPENAI_API_KEY: z.string().min(1),
+  OPENAI_BASE_URL: z.url().min(1),
+  OPENAI_MODEL: z.string().min(1),
 });
-
-const geminiEnvSchema = z.object({
-  ...commonEnvSchema.shape,
-  AI_PROVIDER: z.literal('gemini'),
-  GEMINI_API_KEY: z.string().min(1),
-  GEMINI_MODEL: z.string().min(1),
-  OPENMODEL_API_KEY: z.string().min(1).optional(),
-  OPENMODEL_BASE_URL: z.url().min(1).optional(),
-  OPENMODEL_MODEL: z.string().min(1).optional(),
-});
-
-const envSchema = z.preprocess(
-  value => {
-    if (typeof value === 'object' && value !== null && !('AI_PROVIDER' in value)) {
-      return { ...value, AI_PROVIDER: 'openmodel' };
-    }
-    return value;
-  },
-  z.discriminatedUnion('AI_PROVIDER', [openmodelEnvSchema, geminiEnvSchema]),
-);
 
 export function getValidatedEnv(env: unknown) {
   return envSchema.safeParse(env);

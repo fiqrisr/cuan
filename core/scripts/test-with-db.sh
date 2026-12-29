@@ -7,9 +7,9 @@ export BETTER_AUTH_URL="${BETTER_AUTH_URL:-http://localhost:3000}"
 export CLOUDFLARE_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-dummy}"
 export CLOUDFLARE_DATABASE_ID="${CLOUDFLARE_DATABASE_ID:-dummy}"
 export CLOUDFLARE_D1_TOKEN="${CLOUDFLARE_D1_TOKEN:-dummy}"
-export OPENMODEL_API_KEY="${OPENMODEL_API_KEY:-dummy}"
-export OPENMODEL_BASE_URL="${OPENMODEL_BASE_URL:-http://localhost:3999}"
-export OPENMODEL_MODEL="${OPENMODEL_MODEL:-dummy}"
+export OPENAI_API_KEY="${OPENAI_API_KEY:-dummy}"
+export OPENAI_BASE_URL="${OPENAI_BASE_URL:-http://localhost:3999}"
+export OPENAI_MODEL="${OPENAI_MODEL:-dummy}"
 export NODE_ENV="${NODE_ENV:-test}"
 
 # Tests connect to an ephemeral in-process D1 database provisioned by

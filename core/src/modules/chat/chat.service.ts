@@ -128,8 +128,7 @@ export class ChatService {
         : '- Belum ada akun keuangan yang dibuat.';
 
     const start = performance.now();
-    const model =
-      env.AI_PROVIDER === 'gemini' ? (env.GEMINI_MODEL ?? 'gemini') : env.OPENMODEL_MODEL;
+    const model = env.OPENAI_MODEL;
 
     const priorTurns = await this.buildConversationHistory(userId, history);
     const messages: ChatTurn[] = [...priorTurns, { role: 'user', content: message }];
@@ -205,7 +204,6 @@ export class ChatService {
       {
         event: 'ai_chat_completed',
         userId,
-        provider: env.AI_PROVIDER,
         model,
         intent,
         durationMs,
@@ -264,8 +262,7 @@ export class ChatService {
         : '- Belum ada akun keuangan yang dibuat.';
 
     const start = performance.now();
-    const model =
-      env.AI_PROVIDER === 'gemini' ? (env.GEMINI_MODEL ?? 'gemini') : env.OPENMODEL_MODEL;
+    const model = env.OPENAI_MODEL;
 
     const priorTurns = await this.buildConversationHistory(userId, history);
     const messages: ChatTurn[] = [...priorTurns, { role: 'user', content: message }];
@@ -278,7 +275,7 @@ export class ChatService {
       messages,
       onError({ error }) {
         logger.error(
-          { event: 'ai_stream_failed', userId, provider: env.AI_PROVIDER, model, err: error },
+          { event: 'ai_stream_failed', userId, model, err: error },
           'AI chat stream interrupted',
         );
       },
@@ -298,7 +295,6 @@ export class ChatService {
           {
             event: 'ai_stream_finished',
             userId,
-            provider: env.AI_PROVIDER,
             model,
             durationMs,
             tokens: usage,

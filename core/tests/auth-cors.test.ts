@@ -141,9 +141,9 @@ describe('CORS and Auth Routes in Development', () => {
       CLOUDFLARE_ACCOUNT_ID: 'test-account',
       CLOUDFLARE_DATABASE_ID: 'test-db',
       CLOUDFLARE_D1_TOKEN: 'test-token',
-      AI_PROVIDER: 'gemini',
-      GEMINI_API_KEY: 'test-key',
-      GEMINI_MODEL: 'gemini-flash',
+      OPENAI_API_KEY: 'test-key',
+      OPENAI_BASE_URL: 'http://localhost:3999',
+      OPENAI_MODEL: 'test-model',
     };
 
     const parsed = getValidatedEnv(rawEnv);
