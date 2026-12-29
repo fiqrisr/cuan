@@ -5,6 +5,8 @@ import {
   CreateChatRequestDto,
   CreateChatResponseDto,
   GetChatMessagesResponseDto,
+  StopChatTurnRequestDto,
+  StopChatTurnResponseDto,
 } from './chat.dto';
 import { chatService } from './chat.service';
 
@@ -53,10 +55,30 @@ export const chatController = new Elysia({ prefix: '/api/chat' })
     },
   )
   .post(
+    '/stop',
+    async ({ body, user }) => {
+      return await chatService.stopTurn(user.id, body.message, body.parts);
+    },
+    {
+      auth: true,
+      body: StopChatTurnRequestDto,
+      response: {
+        200: StopChatTurnResponseDto,
+      },
+    },
+  )
+  .post(
     '/stream',
     async ({ body, headers, user, request }) => {
       const timezone = body.timezone || headers['x-timezone'];
-      return chatService.streamChat(body.message, user.id, body.locale, timezone, request.signal);
+      return chatService.streamChat(
+        body.message,
+        user.id,
+        body.locale,
+        timezone,
+        request.signal,
+        body.retry ?? false,
+      );
     },
     {
       auth: true,

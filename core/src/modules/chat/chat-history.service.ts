@@ -1,5 +1,5 @@
 import { convertToModelMessages, type ToolSet, type UIMessage } from 'ai';
-import { asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { chatHistoryState, chatMessages, db } from '@/db';
 import { logger } from '@/lib/logger';
 import type { ChatUIMessage } from './chat.types';
@@ -129,11 +129,142 @@ export class ChatHistoryService {
     return { turnId, messageId, persisted };
   }
 
+  async prepareRetryTurn(
+    userId: string,
+    generation: number,
+    messageText: string,
+  ): Promise<{ turnId: string; messageId: string; persisted: boolean } | null> {
+    const [latestUser] = await db
+      .select({
+        id: chatMessages.id,
+        content: chatMessages.content,
+        turnId: chatMessages.turnId,
+      })
+      .from(chatMessages)
+      .where(and(eq(chatMessages.userId, userId), eq(chatMessages.role, 'user')))
+      .orderBy(desc(chatMessages.createdAt), desc(sql`rowid`))
+      .limit(1);
+
+    if (!latestUser || latestUser.content !== messageText) {
+      return null;
+    }
+
+    const turnId = latestUser.turnId ?? latestUser.id;
+    await db.run(sql`
+      DELETE FROM chat_messages
+      WHERE user_id = ${userId}
+        AND role = 'assistant'
+        AND turn_id = ${turnId}
+        AND COALESCE(
+          (SELECT generation FROM chat_history_state WHERE user_id = ${userId}),
+          0
+        ) = ${generation}
+    `);
+
+    const persisted = (await this.getGeneration(userId)) === generation;
+    return {
+      turnId,
+      messageId: latestUser.id,
+      persisted,
+    };
+  }
+
+  async stopTurnWithPartial(
+    userId: string,
+    messageText: string,
+    rawParts: unknown[],
+  ): Promise<{ success: true; persisted: boolean }> {
+    const [latestUser] = await db
+      .select({
+        id: chatMessages.id,
+        content: chatMessages.content,
+        turnId: chatMessages.turnId,
+      })
+      .from(chatMessages)
+      .where(and(eq(chatMessages.userId, userId), eq(chatMessages.role, 'user')))
+      .orderBy(desc(chatMessages.createdAt), desc(sql`rowid`))
+      .limit(1);
+
+    if (!latestUser || latestUser.content !== messageText) {
+      return { success: true, persisted: false };
+    }
+
+    const turnId = latestUser.turnId ?? latestUser.id;
+    const [state] = await db
+      .insert(chatHistoryState)
+      .values({ userId, generation: 1 })
+      .onConflictDoUpdate({
+        target: chatHistoryState.userId,
+        set: { generation: sql`${chatHistoryState.generation} + 1` },
+      })
+      .returning({ generation: chatHistoryState.generation });
+    const generation = state?.generation ?? (await this.getGeneration(userId));
+
+    await db
+      .delete(chatMessages)
+      .where(
+        and(
+          eq(chatMessages.userId, userId),
+          eq(chatMessages.role, 'assistant'),
+          eq(chatMessages.turnId, turnId),
+        ),
+      );
+
+    const parts = rawParts.filter(
+      (part): part is UIMessage['parts'][number] =>
+        typeof part === 'object' &&
+        part !== null &&
+        'type' in part &&
+        typeof part.type === 'string',
+    );
+    const meaningful = parts.some(part => {
+      if (part.type === 'text' || part.type === 'reasoning') {
+        return part.text.trim().length > 0;
+      }
+      return part.type !== 'step-start';
+    });
+
+    if (meaningful) {
+      await this.saveAssistantTurn(userId, generation, turnId, { parts });
+    }
+
+    return { success: true, persisted: meaningful };
+  }
+
+  async getModelMessagesBeforeTurn(
+    userId: string,
+    excludedTurnId: string,
+    excludedMessageId: string,
+    tools?: ToolSet,
+  ) {
+    const rows = await db
+      .select({
+        id: chatMessages.id,
+        role: chatMessages.role,
+        content: chatMessages.content,
+        parts: chatMessages.parts,
+        turnId: chatMessages.turnId,
+      })
+      .from(chatMessages)
+      .where(eq(chatMessages.userId, userId))
+      .orderBy(asc(chatMessages.createdAt), sql`rowid asc`);
+
+    const messages = rows
+      .filter(row => row.id !== excludedMessageId && row.turnId !== excludedTurnId)
+      .map(row => this.toUIMessage(row));
+
+    return convertToModelMessages(messages, {
+      tools,
+      ignoreIncompleteToolCalls: true,
+    });
+  }
+
   async saveAssistantTurn(
     userId: string,
     generation: number,
     turnId: string,
     assistant: { id?: string; parts: UIMessage['parts'] },
+    options: { prune?: boolean } = {},
   ): Promise<boolean> {
     if (assistant.parts.length === 0) return false;
 
@@ -145,9 +276,10 @@ export class ChatHistoryService {
       parts: assistant.parts,
       turnId,
       generation,
+      upsert: true,
     });
 
-    if (persisted) {
+    if (persisted && options.prune !== false) {
       await this.pruneOldTurns(userId);
     }
 
@@ -263,8 +395,17 @@ export class ChatHistoryService {
     parts: UIMessage['parts'];
     turnId: string;
     generation: number;
+    upsert?: boolean;
   }): Promise<boolean> {
     const partsJson = JSON.stringify(params.parts);
+    const conflictClause = params.upsert
+      ? sql`
+          ON CONFLICT(id) DO UPDATE SET
+            content = excluded.content,
+            parts = excluded.parts,
+            turn_id = excluded.turn_id
+        `
+      : sql``;
     const result = await db.run(sql`
       INSERT INTO chat_messages (id, user_id, role, content, parts, turn_id)
       SELECT ${params.id}, ${params.userId}, ${params.role}, ${params.content}, ${partsJson}, ${params.turnId}
@@ -272,6 +413,7 @@ export class ChatHistoryService {
         (SELECT generation FROM chat_history_state WHERE user_id = ${params.userId}),
         0
       ) = ${params.generation}
+      ${conflictClause}
     `);
     return readChanges(result) > 0;
   }

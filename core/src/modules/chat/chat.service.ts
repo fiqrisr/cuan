@@ -1,10 +1,14 @@
 import {
   type ContentPart,
+  createUIMessageStreamResponse,
   generateText,
+  type ModelMessage,
+  readUIMessageStream,
   stepCountIs,
   streamText,
   type ToolSet,
   type UIMessage,
+  type UIMessageChunk,
 } from 'ai';
 import { env } from '@/env';
 import { getLanguageModel } from '@/lib/ai-provider';
@@ -188,6 +192,10 @@ export class ChatService {
     return chatHistoryService.clearMessages(userId);
   }
 
+  async stopTurn(userId: string, message: string, parts: unknown[]) {
+    return chatHistoryService.stopTurnWithPartial(userId, message, parts);
+  }
+
   async saveMessage(
     userId: string,
     role: 'user' | 'assistant' | 'system',
@@ -341,17 +349,39 @@ export class ChatService {
     locale?: 'en' | 'id',
     timezone: string = 'Asia/Jakarta',
     abortSignal?: AbortSignal,
+    retry: boolean = false,
   ): Promise<Response> {
     const tz = normalizeTimezone(timezone);
-    logger.info({ event: 'chat_stream_started', userId, timezone: tz }, 'streaming chat message');
+    logger.info(
+      { event: 'chat_stream_started', userId, timezone: tz, retry },
+      'streaming chat message',
+    );
     const tools = buildChatTools(userId, tz);
-    const [{ categoriesInfo, accountsInfo }, generation, priorMessages] = await Promise.all([
+    const [{ categoriesInfo, accountsInfo }, generation] = await Promise.all([
       this.loadPromptContext(userId),
       chatHistoryService.getGeneration(userId),
-      chatHistoryService.getModelMessages(userId, tools),
     ]);
 
-    const turn = await chatHistoryService.startTurn(userId, generation, message);
+    let priorMessages: ModelMessage[];
+    let turn: { turnId: string; messageId: string; persisted: boolean };
+    if (retry) {
+      const retryTurn = await chatHistoryService.prepareRetryTurn(userId, generation, message);
+      if (retryTurn) {
+        turn = retryTurn;
+        priorMessages = await chatHistoryService.getModelMessagesBeforeTurn(
+          userId,
+          turn.turnId,
+          turn.messageId,
+          tools,
+        );
+      } else {
+        priorMessages = await chatHistoryService.getModelMessages(userId, tools);
+        turn = await chatHistoryService.startTurn(userId, generation, message);
+      }
+    } else {
+      priorMessages = await chatHistoryService.getModelMessages(userId, tools);
+      turn = await chatHistoryService.startTurn(userId, generation, message);
+    }
     const start = performance.now();
     const model = env.OPENAI_MODEL;
 
@@ -366,6 +396,12 @@ export class ChatService {
         logger.error(
           { event: 'ai_stream_failed', userId, model, err: error },
           'AI chat stream interrupted',
+        );
+      },
+      onAbort(event) {
+        logger.info(
+          { event: 'ai_stream_aborted', userId, model, completedSteps: event.steps.length },
+          'AI chat stream aborted',
         );
       },
       onEnd(event) {
@@ -387,8 +423,9 @@ export class ChatService {
       },
     });
 
-    return result.toUIMessageStreamResponse({
-      generateMessageId: () => crypto.randomUUID(),
+    const assistantMessageId = crypto.randomUUID();
+    const uiStream = result.toUIMessageStream({
+      generateMessageId: () => assistantMessageId,
       onError(error) {
         if (error instanceof BadRequestError) return error.message;
         logger.error(
@@ -397,20 +434,105 @@ export class ChatService {
         );
         return 'Something went wrong while generating a response.';
       },
-      onEnd: async ({ responseMessage }) => {
-        try {
-          await chatHistoryService.saveAssistantTurn(userId, generation, turn.turnId, {
-            id: responseMessage.id || crypto.randomUUID(),
-            parts: responseMessage.parts,
-          });
-        } catch (err) {
+    });
+    let monitorController: ReadableStreamDefaultController<UIMessageChunk> | undefined;
+    const monitorStream = new ReadableStream<UIMessageChunk>({
+      start(controller) {
+        monitorController = controller;
+      },
+      cancel() {
+        monitorController = undefined;
+      },
+    });
+    const closeMonitor = () => {
+      try {
+        monitorController?.close();
+      } catch {
+        // Monitor stream already closed.
+      }
+      monitorController = undefined;
+    };
+
+    let latestMessage: ChatUIMessage | undefined;
+    let persistChain: Promise<void> = Promise.resolve();
+    const persistLatest = (prune = false): Promise<void> => {
+      const message = latestMessage;
+      if (!message?.parts.some(part => part.type !== 'step-start')) {
+        return persistChain;
+      }
+
+      const parts = message.parts;
+      persistChain = persistChain
+        .then(async () => {
+          await chatHistoryService.saveAssistantTurn(
+            userId,
+            generation,
+            turn.turnId,
+            { id: assistantMessageId, parts },
+            { prune },
+          );
+        })
+        .catch(err => {
           logger.error(
             { event: 'chat_stream_save_failed', userId, err },
             'failed to persist streamed chat message',
           );
         }
+      } catch (err) {
+        logger.error(
+          { event: 'chat_stream_monitor_failed', userId, err },
+          'failed to monitor UI message stream',
+        );
+      } finally {
+        resolveMonitorWaiters();
+        abortSignal?.removeEventListener('abort', onAbort);
+        await flushPersistence();
+      }
+    })();
+
+    if (abortSignal?.aborted) {
+      onAbort();
+    } else {
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const reader = uiStream.getReader();
+    const clientStream = new ReadableStream<UIMessageChunk>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            closeMonitor();
+            await monitorPromise;
+            controller.close();
+            return;
+          }
+          const monitorUpdate = monitorController ? nextMonitorUpdate() : Promise.resolve();
+          try {
+            monitorController?.enqueue(value);
+          } catch {
+            monitorController = undefined;
+          }
+          controller.enqueue(value);
+          void monitorUpdate.then(scheduleCheckpoint);
+        } catch (error) {
+          closeMonitor();
+          await monitorPromise;
+          controller.error(error);
+        }
+      },
+      async cancel(reason) {
+        closeMonitor();
+        try {
+          await reader.cancel(reason);
+        } catch {
+          // Source stream already closed or errored.
+        }
+        await monitorPromise;
       },
     });
+
+    return createUIMessageStreamResponse({ stream: clientStream });
   }
 }
 

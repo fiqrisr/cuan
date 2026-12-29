@@ -4,6 +4,7 @@ export const CreateChatRequestDto = t.Object({
   message: t.String({ minLength: 1, maxLength: 2000 }),
   locale: t.Optional(t.Union([t.Literal('en'), t.Literal('id')])),
   timezone: t.Optional(t.String({ maxLength: 100 })),
+  retry: t.Optional(t.Boolean()),
 });
 
 export type CreateChatRequest = typeof CreateChatRequestDto.static;
@@ -33,6 +34,20 @@ export const CreateChatResponseDto = t.Object({
 });
 
 export type CreateChatResponse = typeof CreateChatResponseDto.static;
+
+export const StopChatTurnRequestDto = t.Object({
+  message: t.String({ minLength: 1, maxLength: 2000 }),
+  parts: t.Array(t.Any(), { maxItems: 200 }),
+});
+
+export type StopChatTurnRequest = typeof StopChatTurnRequestDto.static;
+
+export const StopChatTurnResponseDto = t.Object({
+  success: t.Boolean(),
+  persisted: t.Boolean(),
+});
+
+export type StopChatTurnResponse = typeof StopChatTurnResponseDto.static;
 
 export const ChatMessageDto = t.Object({
   id: t.String(),
