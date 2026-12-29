@@ -59,6 +59,7 @@ tasks:
   "db-push":
     command: "bash scripts/db-push.sh"
     preset: server
+    
   seed:
     command: "bun run scripts/seed.ts"
     preset: server
