@@ -88,7 +88,7 @@ The monorepo uses **Moonrepo** for task orchestration and **Bun** as the primary
 - **Backend Tests**: Highly integration-focused using the native `bun:test` runner.
   - Tests do **not** mock the database. Tests connect to an ephemeral, in-process Cloudflare D1 database instance provisioned by `core/tests/setup.ts` via Wrangler's `getPlatformProxy({ persist: false })`. No local containers or state to create or drop.
   - Test via HTTP: Tests instantiate the Elysia app directly and use `app.handle(new Request(...))` for E2E endpoint verification.
-  - Mocking External APIs: Third-party AI APIs are mocked using `Bun.serve` on an isolated port and pointing `OPENMODEL_BASE_URL` to it.
+  - Mocking External APIs: Third-party AI APIs are mocked using `Bun.serve` on an isolated port and pointing `OPENAI_BASE_URL` to it.
   - **Coverage**: Target ≥80% coverage.
   - Command: `cd core && bun run test` (or `moon core:test`).
 - **Frontend Tests**: Native `bun:test` test suites in `web/` (`cd web && bun test`).

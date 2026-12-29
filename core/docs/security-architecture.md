@@ -7,7 +7,7 @@ Cuan is a financial management platform comprising an Elysia.js backend running 
 Security is governed by a **Three-Tier Boundary System**:
 1. **External Ingress Boundary**: Client HTTP requests, auth cookies, chat inputs, and telemetry submissions. Every incoming payload is treated as untrusted and validated against strict schemas before execution.
 2. **Internal Business Logic & Multi-Tenant Boundary**: Database operations and AI tool handlers. All financial entities (`financial_accounts`, `transactions`, `categories`) must be bound to the authenticated `userId`. Cross-tenant mutations are prevented by explicit ownership checks.
-3. **AI / LLM Model Boundary**: Prompts and conversational turns sent to LLMs (OpenAI, Anthropic, Gemini). System prompts are supplemented by strict code-level permission gates. Output from tools and models is defensively typed and validated.
+3. **AI / LLM Model Boundary**: Prompts and conversational turns sent to LLMs via a single OpenAI-compatible API. System prompts are supplemented by strict code-level permission gates. Output from tools and models is defensively typed and validated.
 
 ```
 [ Web SPA / Mobile ]

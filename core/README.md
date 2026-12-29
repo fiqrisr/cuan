@@ -12,7 +12,7 @@ The core backend for Cuan, an AI-powered, chat-centric financial management and 
 2. **Set up Environment:**
    ```bash
    cp .env.example .env
-   # Add your OPENMODEL_API_KEY and Cloudflare D1 credentials
+   # Add your OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, and Cloudflare D1 credentials
    ```
 
 3. **Initialize Local D1 Database:**

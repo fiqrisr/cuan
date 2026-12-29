@@ -14,7 +14,7 @@ We use a Vercel AI SDK Tool Calling architecture. The AI acts as a parser and co
   - `GET /api/chat/messages`: Retrieves the authenticated user's recent persisted conversation history (up to 15 messages).
   - `DELETE /api/chat/messages`: Clears the authenticated user's conversation history.
 - **Controller:** `chat.controller.ts` routes incoming messages and requests to `ChatService`.
-- **Service:** `chat.service.ts` loads prior conversation turns, invokes the LLM (via Vercel AI SDK provider routing), coordinates tool execution, persists chat turns to Cloudflare D1, and enforces rolling retention limits.
+- **Service:** `chat.service.ts` loads prior conversation turns, invokes the LLM (via the Vercel AI SDK), coordinates tool execution, persists chat turns to Cloudflare D1, and enforces rolling retention limits.
 - **Handlers:**
   - `add-transaction.handler.ts`
   - `update-transaction.handler.ts`
@@ -88,8 +88,8 @@ To support continuous conversation and referential requests ("make *that* 50k", 
 2. **D1 Message Persistence:** Chat turns are persisted to the `chat_messages` table (`id`, `user_id`, `role`, `content`, `tool_calls`, `created_at`) so conversations survive page reloads and device switches.
 3. **Rolling Retention Pruning:** To optimize token usage and storage, message history is capped at 15 messages per user. Whenever new messages are saved, older messages beyond the most recent 15 are pruned automatically.
 
-## OpenModel & Gemini Provider Routing
-The interaction with the LLM is routed through `lib/ai-provider.ts`. Based on `AI_PROVIDER`, it selects either Google Gemini (`@ai-sdk/google`) or OpenModel/OpenAI-compatible endpoints (`@ai-sdk/openai`), configurable via environment variables (`OPENMODEL_API_KEY`, `OPENMODEL_BASE_URL`, `OPENMODEL_MODEL`, `GEMINI_API_KEY`, `GEMINI_MODEL`).
+## OpenAI-Compatible API
+The interaction with the LLM is routed through `lib/ai-provider.ts`. It uses `@ai-sdk/openai` with the Chat Completions API against a single OpenAI-compatible endpoint, configurable via `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL`.
 
 ## Known Gotchas
 
