@@ -15,7 +15,9 @@ export const transactions = sqliteTable(
       .references(() => user.id, { onDelete: 'cascade' }),
     accountId: text('account_id').references(() => financialAccounts.id),
     type: text('type').$type<'expense' | 'income'>().notNull(),
+    kind: text('kind').$type<'regular' | 'transfer'>().notNull().default('regular'),
     amount: text('amount').notNull(),
+    amountUnits: integer('amount_units').notNull().default(0),
     currency: text('currency').notNull().default('IDR'),
     categoryId: integer('category_id')
       .references(() => categories.id)
@@ -32,7 +34,10 @@ export const transactions = sqliteTable(
       .$onUpdate(() => new Date())
       .notNull(),
   },
-  table => [index('transactions_user_id_idx').on(table.userId)],
+  table => [
+    index('transactions_user_id_idx').on(table.userId),
+    index('transactions_user_kind_idx').on(table.userId, table.kind),
+  ],
 );
 
 export const transactionRelations = relations(transactions, ({ one }) => ({

@@ -1,4 +1,5 @@
 import { t } from 'elysia';
+import { MAX_MONEY_AMOUNT } from '@/lib/money';
 
 export const FormattedFinancialAccountDto = t.Object({
   id: t.String(),
@@ -15,7 +16,7 @@ export const CreateFinancialAccountRequestDto = t.Object({
   name: t.String({ minLength: 1, maxLength: 100 }),
   type: t.Union([t.Literal('bank'), t.Literal('e-wallet'), t.Literal('cash'), t.Literal('other')]),
   currency: t.Optional(t.String({ minLength: 3, maxLength: 3 })),
-  initialBalance: t.Optional(t.Number({ minimum: 0 })),
+  initialBalance: t.Optional(t.Number({ minimum: 0, maximum: MAX_MONEY_AMOUNT })),
 });
 
 export type CreateFinancialAccountRequest = typeof CreateFinancialAccountRequestDto.static;

@@ -1,12 +1,13 @@
 import { db } from '@/db';
 import { BadRequestError } from '@/lib/error';
+import type { MoneyInput } from '@/lib/money';
 import { logger } from '@/middleware/logger';
 import { financialAccountService } from '@/modules/financial-account/financial-account.service';
 import { transactionService } from '@/modules/transaction/transaction.service';
 import { formatLocalDate } from '../chat.prompt';
 export type UpdateTransactionParams = {
   transactionId?: string;
-  amount?: number;
+  amount?: MoneyInput;
   category?: string;
   accountName?: string;
   description?: string;

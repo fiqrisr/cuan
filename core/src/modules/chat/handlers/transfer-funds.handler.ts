@@ -1,14 +1,20 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { financialAccounts, transactions } from '@/db/schema';
 import { BadRequestError } from '@/lib/error';
+import {
+  formatMoneyUnits,
+  type MoneyInput,
+  parsePositiveMoneyToUnits,
+  unitsToNumber,
+} from '@/lib/money';
 import { logger } from '@/middleware/logger';
 import { financialAccountService } from '@/modules/financial-account/financial-account.service';
 import { formatLocalDate } from '../chat.prompt';
 export type TransferFundsParams = {
   sourceAccount: string;
   destinationAccount: string;
-  amount: number;
+  amount: MoneyInput;
   date: string;
   currency?: string;
 };
@@ -19,6 +25,8 @@ export async function handleTransferFunds(
   timezone: string = 'Asia/Jakarta',
 ) {
   const { sourceAccount, destinationAccount, amount, date, currency = 'IDR' } = params;
+  const amountUnits = parsePositiveMoneyToUnits(amount);
+  const amountText = formatMoneyUnits(amountUnits);
 
   logger.info(
     { event: 'handle_transfer_funds', sourceAccount, destinationAccount, amount },
@@ -29,19 +37,16 @@ export async function handleTransferFunds(
     throw new BadRequestError('Source account and destination account cannot be the same.');
   }
 
-  // 1. Fetch source account
   const sourceAcct = await financialAccountService.getByName(sourceAccount, userId);
   if (!sourceAcct) {
     throw new BadRequestError(`Source account '${sourceAccount}' not found.`);
   }
 
-  // 2. Fetch destination account
   const destinationAcct = await financialAccountService.getByName(destinationAccount, userId);
   if (!destinationAcct) {
     throw new BadRequestError(`Destination account '${destinationAccount}' not found.`);
   }
 
-  // 3. Find the 'transfer' category
   const cat = await db.query.categories.findFirst({
     where: (c, { eq, and, or, isNull }) =>
       and(eq(c.name, 'transfer'), or(eq(c.userId, userId), isNull(c.userId))),
@@ -50,53 +55,53 @@ export async function handleTransferFunds(
     throw new BadRequestError("System category 'transfer' not found. Please seed the database.");
   }
 
-  // 4. Perform database updates atomically via db.batch
-  // (D1 has no interactive transactions)
   const [sourceRows, destRows] = await db.batch([
-    // Insert outgoing transaction
     db
       .insert(transactions)
       .values({
         userId,
         accountId: sourceAcct.id,
         type: 'expense',
-        amount: amount.toString(),
+        kind: 'transfer',
+        amount: amountText,
+        amountUnits,
         currency,
         categoryId: cat.id,
         description: `Transfer to ${destinationAcct.name}`,
         date: new Date(date),
       })
       .returning(),
-    // Insert incoming transaction
     db
       .insert(transactions)
       .values({
         userId,
         accountId: destinationAcct.id,
         type: 'income',
-        amount: amount.toString(),
+        kind: 'transfer',
+        amount: amountText,
+        amountUnits,
         currency,
         categoryId: cat.id,
         description: `Transfer from ${sourceAcct.name}`,
         date: new Date(date),
       })
       .returning(),
-    // Deduct balance from source account
     db
       .update(financialAccounts)
       .set({
-        balance: sql`${financialAccounts.balance} - ${amount}`,
+        balanceUnits: sql`${financialAccounts.balanceUnits} - ${amountUnits}`,
         updatedAt: new Date(),
       })
-      .where(eq(financialAccounts.id, sourceAcct.id)),
-    // Add balance to destination account
+      .where(and(eq(financialAccounts.id, sourceAcct.id), eq(financialAccounts.userId, userId))),
     db
       .update(financialAccounts)
       .set({
-        balance: sql`${financialAccounts.balance} + ${amount}`,
+        balanceUnits: sql`${financialAccounts.balanceUnits} + ${amountUnits}`,
         updatedAt: new Date(),
       })
-      .where(eq(financialAccounts.id, destinationAcct.id)),
+      .where(
+        and(eq(financialAccounts.id, destinationAcct.id), eq(financialAccounts.userId, userId)),
+      ),
   ]);
   const [sourceTx] = sourceRows;
   const [destTx] = destRows;
@@ -106,7 +111,6 @@ export async function handleTransferFunds(
     'transfer recorded successfully',
   );
 
-  // Fetch updated balances
   const updatedSource = await financialAccountService.getById(sourceAcct.id, userId);
   const updatedDest = await financialAccountService.getById(destinationAcct.id, userId);
 
@@ -122,7 +126,8 @@ export async function handleTransferFunds(
         name: destinationAcct.name,
         balance: Number(updatedDest?.balance ?? 0),
       },
-      amount,
+      amount: unitsToNumber(amountUnits),
+      currency,
       date,
       localDate: formatLocalDate(date, timezone),
       transactions: [
@@ -131,7 +136,7 @@ export async function handleTransferFunds(
           userId: sourceTx.userId,
           accountId: sourceTx.accountId,
           type: sourceTx.type,
-          amount: Number(sourceTx.amount),
+          amount: unitsToNumber(sourceTx.amountUnits),
           currency: sourceTx.currency,
           category: cat.label,
           description: sourceTx.description,
@@ -145,13 +150,13 @@ export async function handleTransferFunds(
           userId: destTx.userId,
           accountId: destTx.accountId,
           type: destTx.type,
-          amount: Number(destTx.amount),
+          amount: unitsToNumber(destTx.amountUnits),
           currency: destTx.currency,
           category: cat.label,
           description: destTx.description,
           date: destTx.date.toISOString(),
-          createdAt: destTx.createdAt.toISOString(),
           localDate: formatLocalDate(destTx.date, timezone),
+          createdAt: destTx.createdAt.toISOString(),
           updatedAt: destTx.updatedAt.toISOString(),
         },
       ],

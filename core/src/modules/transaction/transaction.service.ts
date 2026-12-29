@@ -1,9 +1,17 @@
-import { and, count, eq, gte, like, lte, sql } from 'drizzle-orm';
+import { and, count, eq, gte, inArray, isNull, like, lte, or, sql } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
-import { db, financialAccounts, transactions } from '@/db';
+import { categories, db, financialAccounts, transactions } from '@/db';
 import { BadRequestError, InternalServerError, NotFoundError } from '@/lib/error';
 import { logger } from '@/lib/logger';
 import { metrics } from '@/lib/metrics';
+import {
+  formatMoneyUnits,
+  type MoneyInput,
+  parseMoneyToUnits,
+  parsePositiveMoneyToUnits,
+  signedImpact,
+  unitsToNumber,
+} from '@/lib/money';
 import type { Transaction } from './transaction.schema';
 import type {
   CategorySpendingChange,
@@ -15,13 +23,25 @@ import type {
   TransactionStatsFilters,
 } from './transaction.types';
 
+export type CreateTransactionInput = {
+  userId: string;
+  type: 'expense' | 'income';
+  amount: MoneyInput;
+  currency: string;
+  categoryId: number;
+  description?: string;
+  date: Date;
+  accountId?: string;
+  kind?: 'regular' | 'transfer';
+};
+
 function formatTransaction(tx: Transaction, categoryName: string | null): FormattedTransaction {
   return {
     id: tx.id,
     userId: tx.userId,
     accountId: tx.accountId,
     type: tx.type,
-    amount: Number(tx.amount),
+    amount: unitsToNumber(tx.amountUnits),
     currency: tx.currency,
     categoryId: tx.categoryId,
     category: categoryName,
@@ -57,11 +77,11 @@ export class TransactionService {
     }
 
     if (filters.minAmount !== undefined) {
-      conditions.push(gte(sql`CAST(${transactions.amount} AS REAL)`, filters.minAmount));
+      conditions.push(gte(transactions.amountUnits, parseMoneyToUnits(filters.minAmount)));
     }
 
     if (filters.maxAmount !== undefined) {
-      conditions.push(lte(sql`CAST(${transactions.amount} AS REAL)`, filters.maxAmount));
+      conditions.push(lte(transactions.amountUnits, parseMoneyToUnits(filters.maxAmount)));
     }
 
     if (filters.categoryId !== undefined) {
@@ -93,7 +113,7 @@ export class TransactionService {
 
     const sortCol =
       filters.sort === 'amount'
-        ? sql`CAST(${transactions.amount} AS REAL)`
+        ? transactions.amountUnits
         : filters.sort === 'created_at'
           ? transactions.createdAt
           : transactions.date;
@@ -111,18 +131,19 @@ export class TransactionService {
       db
         .select({
           totalCount: count(),
-          totalIncome: sql<number>`COALESCE(SUM(CASE WHEN ${transactions.type} = 'income' THEN CAST(${transactions.amount} AS REAL) ELSE 0 END), 0)`,
-          totalExpense: sql<number>`COALESCE(SUM(CASE WHEN ${transactions.type} = 'expense' THEN CAST(${transactions.amount} AS REAL) ELSE 0 END), 0)`,
+          totalIncomeUnits: sql<number>`COALESCE(SUM(CASE WHEN ${transactions.type} = 'income' AND ${transactions.kind} = 'regular' THEN ${transactions.amountUnits} ELSE 0 END), 0)`,
+          totalExpenseUnits: sql<number>`COALESCE(SUM(CASE WHEN ${transactions.type} = 'expense' AND ${transactions.kind} = 'regular' THEN ${transactions.amountUnits} ELSE 0 END), 0)`,
         })
         .from(transactions)
         .where(whereClause),
     ]);
 
-    const total = aggResult?.totalCount ?? 0;
-    const totalIncome = Number(aggResult?.totalIncome ?? 0);
-    const totalExpense = Number(aggResult?.totalExpense ?? 0);
-    const netCashflow = totalIncome - totalExpense;
-    // Batch-fetch category names
+    const total = Number(aggResult?.totalCount ?? 0);
+    const totalIncomeUnits = Number(aggResult?.totalIncomeUnits ?? 0);
+    const totalExpenseUnits = Number(aggResult?.totalExpenseUnits ?? 0);
+    const totalIncome = unitsToNumber(totalIncomeUnits);
+    const totalExpense = unitsToNumber(totalExpenseUnits);
+    const netCashflow = unitsToNumber(totalIncomeUnits - totalExpenseUnits);
     const categoryIds = [...new Set(rows.map(r => r.categoryId))];
     const cats =
       categoryIds.length > 0
@@ -151,6 +172,7 @@ export class TransactionService {
       },
     };
   }
+
   async getById(id: string, userId: string): Promise<FormattedTransaction | null> {
     const row = await db.query.transactions.findFirst({
       where: (tx, { and, eq }) => and(eq(tx.id, id), eq(tx.userId, userId)),
@@ -159,89 +181,122 @@ export class TransactionService {
     if (!row) return null;
     return formatTransaction(row, row.category?.label ?? null);
   }
-  async create(data: {
-    userId: string;
-    type: 'expense' | 'income';
-    amount: number;
-    currency: string;
-    categoryId: number;
-    description?: string;
-    date: Date;
-    accountId?: string;
-  }): Promise<FormattedTransaction> {
-    if (data.accountId) {
-      const targetAccountId = data.accountId;
-      const acct = await db.query.financialAccounts.findFirst({
-        where: (fa, { and, eq }) => and(eq(fa.id, targetAccountId), eq(fa.userId, data.userId)),
+
+  async create(data: CreateTransactionInput): Promise<FormattedTransaction> {
+    const [created] = await this.createMany([data]);
+    return created;
+  }
+
+  async createMany(items: CreateTransactionInput[]): Promise<FormattedTransaction[]> {
+    if (items.length === 0) return [];
+    const userId = items[0].userId;
+    if (items.some(item => item.userId !== userId)) {
+      throw new BadRequestError('All transactions in a batch must belong to the same user');
+    }
+
+    const parsed = items.map(item => {
+      const amountUnits = parsePositiveMoneyToUnits(item.amount);
+      if (Number.isNaN(item.date.getTime())) {
+        throw new BadRequestError('Invalid date format');
+      }
+      return { ...item, amountUnits };
+    });
+
+    const accountIds = [
+      ...new Set(parsed.map(item => item.accountId).filter((id): id is string => Boolean(id))),
+    ];
+    if (accountIds.length > 0) {
+      const accounts = await db.query.financialAccounts.findMany({
+        where: and(eq(financialAccounts.userId, userId), inArray(financialAccounts.id, accountIds)),
       });
-      if (!acct) {
+      if (accounts.length !== accountIds.length) {
         throw new NotFoundError('Financial account not found');
       }
     }
 
-    const cat = await db.query.categories.findFirst({
-      where: (c, { eq, and, or, isNull }) =>
-        and(eq(c.id, data.categoryId), or(eq(c.userId, data.userId), isNull(c.userId))),
+    const categoryIds = [...new Set(parsed.map(item => item.categoryId))];
+    const categoryRows = await db.query.categories.findMany({
+      where: and(
+        or(eq(categories.userId, userId), isNull(categories.userId)),
+        inArray(categories.id, categoryIds),
+      ),
     });
-    if (!cat) {
+    if (categoryRows.length !== categoryIds.length) {
       throw new NotFoundError('Category not found');
     }
+    const catMap = new Map(categoryRows.map(c => [c.id, c.label]));
 
-    const insertStmt = db
-      .insert(transactions)
-      .values({
-        userId: data.userId,
-        type: data.type,
-        amount: data.amount.toString(),
-        currency: data.currency,
-        categoryId: data.categoryId,
-        description: data.description ?? '',
-        date: data.date,
-        accountId: data.accountId || null,
-      })
-      .returning();
+    const statements: BatchItem<'sqlite'>[] = parsed.map(item =>
+      db
+        .insert(transactions)
+        .values({
+          userId,
+          type: item.type,
+          kind: item.kind ?? 'regular',
+          amount: formatMoneyUnits(item.amountUnits),
+          amountUnits: item.amountUnits,
+          currency: item.currency,
+          categoryId: item.categoryId,
+          description: item.description ?? '',
+          date: item.date,
+          accountId: item.accountId || null,
+        })
+        .returning(),
+    );
 
-    // D1 has no interactive transactions; db.batch is the atomic unit.
-    const balanceDelta = data.type === 'expense' ? -data.amount : data.amount;
+    const balanceDeltas = new Map<string, number>();
+    for (const item of parsed) {
+      if (!item.accountId) continue;
+      const delta = signedImpact(item.type, item.amountUnits);
+      const next = (balanceDeltas.get(item.accountId) ?? 0) + delta;
+      balanceDeltas.set(item.accountId, next);
+    }
+    for (const [accountId, deltaUnits] of balanceDeltas) {
+      if (deltaUnits === 0) continue;
+      statements.push(
+        db
+          .update(financialAccounts)
+          .set({
+            balanceUnits: sql`${financialAccounts.balanceUnits} + ${deltaUnits}`,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(financialAccounts.id, accountId), eq(financialAccounts.userId, userId))),
+      );
+    }
+
     const startBatch = performance.now();
-    const results = data.accountId
-      ? await db.batch([
-          insertStmt,
-          db
-            .update(financialAccounts)
-            .set({ balance: sql`${financialAccounts.balance} + ${balanceDelta}` })
-            .where(
-              and(
-                eq(financialAccounts.id, data.accountId),
-                eq(financialAccounts.userId, data.userId),
-              ),
-            ),
-        ])
-      : await db.batch([insertStmt]);
+    const results = await db.batch(statements as [BatchItem<'sqlite'>, ...BatchItem<'sqlite'>[]]);
     const batchDurationMs = Math.round(performance.now() - startBatch);
-    metrics.recordD1Batch(data.accountId ? 2 : 1, batchDurationMs);
-    const [created] = results[0];
+    metrics.recordD1Batch(statements.length, batchDurationMs);
+
+    const insertedRows = results
+      .slice(0, parsed.length)
+      .map(result => (result as Transaction[])[0])
+      .filter((row): row is Transaction => Boolean(row));
+    if (insertedRows.length !== parsed.length) {
+      throw new InternalServerError('Failed to create transactions');
+    }
 
     logger.info(
       {
-        event: 'transaction_created',
-        transactionId: created.id,
-        userId: data.userId,
-        type: data.type,
-        amount: data.amount,
-        accountId: data.accountId,
+        event: items.length === 1 ? 'transaction_created' : 'transactions_created',
+        transactionIds: insertedRows.map(row => row.id),
+        userId,
+        count: insertedRows.length,
+        statementCount: statements.length,
         batchDurationMs,
       },
-      'Transaction created and account balance updated via atomic batch',
+      'Transactions created and account balances updated via atomic batch',
     );
-    return formatTransaction(created, cat.label);
+
+    return insertedRows.map(row => formatTransaction(row, catMap.get(row.categoryId) ?? null));
   }
 
   async update(
     id: string,
     userId: string,
     data: {
-      amount?: number;
+      amount?: MoneyInput;
       description?: string;
       categoryId?: number;
       date?: string;
@@ -256,12 +311,9 @@ export class TransactionService {
       throw new NotFoundError('Transaction not found');
     }
 
-    // Validate and process new amount/type
-    const oldAmount = Number(existing.amount);
-    const newAmount = data.amount !== undefined ? Number(data.amount) : oldAmount;
-    if (Number.isNaN(newAmount) || newAmount < 0) {
-      throw new BadRequestError('Invalid amount');
-    }
+    const oldAmountUnits = existing.amountUnits;
+    const newAmountUnits =
+      data.amount !== undefined ? parsePositiveMoneyToUnits(data.amount) : oldAmountUnits;
 
     const oldType = existing.type;
     const newType = data.type ?? oldType;
@@ -269,7 +321,6 @@ export class TransactionService {
     const oldAccountId = existing.accountId;
     const newAccountId = data.accountId !== undefined ? data.accountId : oldAccountId;
 
-    // Validate account if changing/setting
     if (newAccountId) {
       const acct = await db.query.financialAccounts.findFirst({
         where: (fa, { and, eq }) => and(eq(fa.id, newAccountId), eq(fa.userId, userId)),
@@ -279,7 +330,6 @@ export class TransactionService {
       }
     }
 
-    // Validate category if changing
     if (data.categoryId !== undefined) {
       const catId = Number(data.categoryId);
       const cat = await db.query.categories.findFirst({
@@ -291,7 +341,6 @@ export class TransactionService {
       }
     }
 
-    // Validate date if changing
     let parsedDate: Date | undefined;
     if (data.date !== undefined) {
       parsedDate = new Date(data.date);
@@ -301,14 +350,16 @@ export class TransactionService {
     }
 
     const updateValues: Record<string, unknown> = { updatedAt: new Date() };
-    if (data.amount !== undefined) updateValues.amount = newAmount.toString();
+    if (data.amount !== undefined) {
+      updateValues.amount = formatMoneyUnits(newAmountUnits);
+      updateValues.amountUnits = newAmountUnits;
+    }
     if (data.description !== undefined) updateValues.description = data.description;
     if (data.categoryId !== undefined) updateValues.categoryId = Number(data.categoryId);
     if (parsedDate !== undefined) updateValues.date = parsedDate;
     if (data.type !== undefined) updateValues.type = data.type;
     if (data.accountId !== undefined) updateValues.accountId = data.accountId;
 
-    // D1 has no interactive transactions; db.batch is the atomic unit.
     const statements: BatchItem<'sqlite'>[] = [
       db
         .update(transactions)
@@ -317,10 +368,9 @@ export class TransactionService {
     ];
 
     if (oldAccountId === newAccountId) {
-      // Account didn't change - compute net delta on the same account
       if (oldAccountId) {
-        const oldImpact = oldType === 'expense' ? -oldAmount : oldAmount;
-        const newImpact = newType === 'expense' ? -newAmount : newAmount;
+        const oldImpact = signedImpact(oldType, oldAmountUnits);
+        const newImpact = signedImpact(newType, newAmountUnits);
         const netDelta = newImpact - oldImpact;
 
         if (netDelta !== 0) {
@@ -328,38 +378,43 @@ export class TransactionService {
             db
               .update(financialAccounts)
               .set({
-                balance: sql`${financialAccounts.balance} + ${netDelta}`,
+                balanceUnits: sql`${financialAccounts.balanceUnits} + ${netDelta}`,
                 updatedAt: new Date(),
               })
-              .where(eq(financialAccounts.id, oldAccountId)),
+              .where(
+                and(eq(financialAccounts.id, oldAccountId), eq(financialAccounts.userId, userId)),
+              ),
           );
         }
       }
     } else {
-      // Account changed - reverse old impact on oldAccountId and apply new impact on newAccountId
       if (oldAccountId) {
-        const oldDelta = oldType === 'expense' ? oldAmount : -oldAmount;
+        const oldDelta = -signedImpact(oldType, oldAmountUnits);
         statements.push(
           db
             .update(financialAccounts)
             .set({
-              balance: sql`${financialAccounts.balance} + ${oldDelta}`,
+              balanceUnits: sql`${financialAccounts.balanceUnits} + ${oldDelta}`,
               updatedAt: new Date(),
             })
-            .where(eq(financialAccounts.id, oldAccountId)),
+            .where(
+              and(eq(financialAccounts.id, oldAccountId), eq(financialAccounts.userId, userId)),
+            ),
         );
       }
 
       if (newAccountId) {
-        const newDelta = newType === 'expense' ? -newAmount : newAmount;
+        const newDelta = signedImpact(newType, newAmountUnits);
         statements.push(
           db
             .update(financialAccounts)
             .set({
-              balance: sql`${financialAccounts.balance} + ${newDelta}`,
+              balanceUnits: sql`${financialAccounts.balanceUnits} + ${newDelta}`,
               updatedAt: new Date(),
             })
-            .where(eq(financialAccounts.id, newAccountId)),
+            .where(
+              and(eq(financialAccounts.id, newAccountId), eq(financialAccounts.userId, userId)),
+            ),
         );
       }
     }
@@ -393,27 +448,25 @@ export class TransactionService {
       throw new NotFoundError('Transaction not found');
     }
 
-    // D1 has no interactive transactions; db.batch is the atomic unit.
     const statements: BatchItem<'sqlite'>[] = [
       db.delete(transactions).where(and(eq(transactions.id, id), eq(transactions.userId, userId))),
     ];
 
-    // Reverse balance impact
     if (existing.accountId) {
-      const amount = Number(existing.amount);
-      const delta = existing.type === 'expense' ? amount : -amount;
+      const delta = -signedImpact(existing.type, existing.amountUnits);
       statements.push(
         db
           .update(financialAccounts)
           .set({
-            balance: sql`${financialAccounts.balance} + ${delta}`,
+            balanceUnits: sql`${financialAccounts.balanceUnits} + ${delta}`,
             updatedAt: new Date(),
           })
-          .where(eq(financialAccounts.id, existing.accountId)),
+          .where(
+            and(eq(financialAccounts.id, existing.accountId), eq(financialAccounts.userId, userId)),
+          ),
       );
     }
 
-    // db.batch types require a fixed tuple; the balance statement is optional.
     const startBatch = performance.now();
     await db.batch(statements as [BatchItem<'sqlite'>, ...BatchItem<'sqlite'>[]]);
     const batchDurationMs = Math.round(performance.now() - startBatch);
@@ -474,6 +527,7 @@ export class TransactionService {
 
     const conditions = [
       eq(transactions.userId, filters.userId),
+      eq(transactions.kind, 'regular'),
       gte(transactions.date, prevFromDate),
       lte(transactions.date, toDate),
     ];
@@ -501,34 +555,30 @@ export class TransactionService {
       if (rowTime >= fromTime && rowTime <= toTime) {
         currentRows.push(row);
       } else if (rowTime >= prevFromTime && rowTime <= prevToTime && row.type === 'expense') {
-        const amount = Number(row.amount);
         const current = prevExpenseCategoryMap.get(row.categoryId) ?? 0;
-        prevExpenseCategoryMap.set(row.categoryId, current + amount);
+        prevExpenseCategoryMap.set(row.categoryId, current + row.amountUnits);
       }
     }
-    // 1. Calculate Summary Info
-    let totalIncome = 0;
-    let totalExpense = 0;
+
+    let totalIncomeUnits = 0;
+    let totalExpenseUnits = 0;
 
     for (const row of currentRows) {
-      const amount = Number(row.amount);
       if (row.type === 'income') {
-        totalIncome += amount;
+        totalIncomeUnits += row.amountUnits;
       } else if (row.type === 'expense') {
-        totalExpense += amount;
+        totalExpenseUnits += row.amountUnits;
       }
     }
 
-    const netSavings = totalIncome - totalExpense;
-    const savingsRate = totalIncome > 0 ? (netSavings / totalIncome) * 100 : 0;
+    const netSavingsUnits = totalIncomeUnits - totalExpenseUnits;
+    const savingsRate = totalIncomeUnits > 0 ? (netSavingsUnits / totalIncomeUnits) * 100 : 0;
 
-    // 2. Calculate Category Breakdown for Expenses
     const categoryAmountMap = new Map<number, number>();
     for (const row of currentRows) {
       if (row.type === 'expense') {
-        const amount = Number(row.amount);
         const current = categoryAmountMap.get(row.categoryId) ?? 0;
-        categoryAmountMap.set(row.categoryId, current + amount);
+        categoryAmountMap.set(row.categoryId, current + row.amountUnits);
       }
     }
 
@@ -543,46 +593,41 @@ export class TransactionService {
         : [];
     const catMap = new Map<number, string>(cats.map(c => [c.id, c.label]));
     const categoriesBreakdown = Array.from(categoryAmountMap.entries())
-      .map(([catId, amount]) => {
+      .map(([catId, amountUnits]) => {
         const label = catMap.get(catId) ?? 'Uncategorized';
-        const percentage = totalExpense > 0 ? (amount / totalExpense) * 100 : 0;
+        const percentage = totalExpenseUnits > 0 ? (amountUnits / totalExpenseUnits) * 100 : 0;
         return {
           id: catId,
           label,
-          amount: Math.round(amount * 100) / 100,
+          amount: unitsToNumber(amountUnits),
           percentage: Math.round(percentage * 100) / 100,
         };
       })
       .sort((a, b) => b.amount - a.amount);
 
-    // 3. Daily Stats (Time Series)
-    // We want to generate all dates from fromDate to toDate (inclusive) formatted as YYYY-MM-DD
-    const dailyMap = new Map<string, { income: number; expense: number }>();
+    const dailyMap = new Map<string, { incomeUnits: number; expenseUnits: number }>();
 
     const currentDate = new Date(fromDate);
-    // Use a safety counter to avoid infinite loops
     let safetyCounter = 0;
     while (currentDate <= toDate && safetyCounter < 1000) {
       const dateStr = currentDate.toISOString().split('T')[0];
-      dailyMap.set(dateStr, { income: 0, expense: 0 });
+      dailyMap.set(dateStr, { incomeUnits: 0, expenseUnits: 0 });
       currentDate.setDate(currentDate.getDate() + 1);
       safetyCounter++;
     }
-    // Also make sure to include the toDate itself (if not already included due to time components)
     const toDateStr = toDate.toISOString().split('T')[0];
     if (!dailyMap.has(toDateStr)) {
-      dailyMap.set(toDateStr, { income: 0, expense: 0 });
+      dailyMap.set(toDateStr, { incomeUnits: 0, expenseUnits: 0 });
     }
 
     for (const row of currentRows) {
       const dateStr = row.date.toISOString().split('T')[0];
-      const amount = Number(row.amount);
-      const dayData = dailyMap.get(dateStr) ?? { income: 0, expense: 0 };
+      const dayData = dailyMap.get(dateStr) ?? { incomeUnits: 0, expenseUnits: 0 };
 
       if (row.type === 'income') {
-        dayData.income += amount;
+        dayData.incomeUnits += row.amountUnits;
       } else if (row.type === 'expense') {
-        dayData.expense += amount;
+        dayData.expenseUnits += row.amountUnits;
       }
 
       dailyMap.set(dateStr, dayData);
@@ -591,39 +636,37 @@ export class TransactionService {
     const dailyStats = Array.from(dailyMap.entries())
       .map(([date, data]) => ({
         date,
-        income: Math.round(data.income * 100) / 100,
-        expense: Math.round(data.expense * 100) / 100,
+        income: unitsToNumber(data.incomeUnits),
+        expense: unitsToNumber(data.expenseUnits),
       }))
       .sort((a, b) => a.date.localeCompare(b.date));
 
-    // 4. Calculate Spending Changes by Category
     const increasesCandidates: CategorySpendingChange[] = [];
     const decreasesCandidates: CategorySpendingChange[] = [];
 
     for (const catId of allCategoryIds) {
-      const currentAmount = categoryAmountMap.get(catId) ?? 0;
-      const previousAmount = prevExpenseCategoryMap.get(catId) ?? 0;
-      const amountChange = Math.round((currentAmount - previousAmount) * 100) / 100;
+      const currentAmountUnits = categoryAmountMap.get(catId) ?? 0;
+      const previousAmountUnits = prevExpenseCategoryMap.get(catId) ?? 0;
+      const amountChangeUnits = currentAmountUnits - previousAmountUnits;
       const label = catMap.get(catId) ?? 'Uncategorized';
 
       let percentageChange: number | null = null;
-      if (previousAmount > 0) {
-        percentageChange =
-          Math.round(((currentAmount - previousAmount) / previousAmount) * 100 * 100) / 100;
+      if (previousAmountUnits > 0) {
+        percentageChange = Math.round((amountChangeUnits / previousAmountUnits) * 100 * 100) / 100;
       }
 
       const changeItem: CategorySpendingChange = {
         id: catId,
         label,
-        currentAmount: Math.round(currentAmount * 100) / 100,
-        previousAmount: Math.round(previousAmount * 100) / 100,
-        amountChange,
+        currentAmount: unitsToNumber(currentAmountUnits),
+        previousAmount: unitsToNumber(previousAmountUnits),
+        amountChange: unitsToNumber(amountChangeUnits),
         percentageChange,
       };
 
-      if (amountChange > 0) {
+      if (amountChangeUnits > 0) {
         increasesCandidates.push(changeItem);
-      } else if (amountChange < 0) {
+      } else if (amountChangeUnits < 0) {
         decreasesCandidates.push(changeItem);
       }
     }
@@ -647,9 +690,9 @@ export class TransactionService {
 
     return {
       summary: {
-        totalIncome: Math.round(totalIncome * 100) / 100,
-        totalExpense: Math.round(totalExpense * 100) / 100,
-        netSavings: Math.round(netSavings * 100) / 100,
+        totalIncome: unitsToNumber(totalIncomeUnits),
+        totalExpense: unitsToNumber(totalExpenseUnits),
+        netSavings: unitsToNumber(netSavingsUnits),
         savingsRate: Math.round(savingsRate * 100) / 100,
       },
       categories: categoriesBreakdown,

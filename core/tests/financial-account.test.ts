@@ -3,6 +3,7 @@ import { app } from '@/app';
 import { db } from '@/db';
 import { account, financialAccounts, session, transactions, user, verification } from '@/db/schema';
 import { auth } from '@/modules/auth';
+import { financialAccountService } from '@/modules/financial-account/financial-account.service';
 
 async function clearDatabase(): Promise<void> {
   await db.delete(transactions);
@@ -180,6 +181,33 @@ describe('Financial Accounts API', () => {
       }),
     );
     expect(res.status).toBe(400);
+  });
+
+  it('stores fractional initial balances exactly and adjusts balances through units', async () => {
+    const cookies = await getAuthCookies(`fa-precision-${Date.now()}@example.com`);
+
+    const res = await app.handle(
+      new Request('http://localhost/api/financial-accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookies },
+        body: JSON.stringify({ name: 'Fractional', type: 'cash', initialBalance: 1000.1 }),
+      }),
+    );
+    const created = ((await res.json()) as unknown as { data: { id: string; balance: number } })
+      .data;
+    expect(created.balance).toBe(1000.1);
+
+    await financialAccountService.adjustBalance(created.id, '0.2');
+
+    const listRes = await app.handle(
+      new Request('http://localhost/api/financial-accounts', {
+        headers: { Cookie: cookies },
+      }),
+    );
+    const all = (
+      (await listRes.json()) as unknown as { data: Array<{ id: string; balance: number }> }
+    ).data;
+    expect(all.find(account => account.id === created.id)?.balance).toBe(1000.3);
   });
 
   it('returns 401 without auth', async () => {

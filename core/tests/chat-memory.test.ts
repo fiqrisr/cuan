@@ -12,6 +12,7 @@ import {
   user,
   verification,
 } from '@/db/schema';
+import { parseMoneyToUnits, unitsToNumber } from '@/lib/money';
 import { auth } from '@/modules/auth';
 import { chatService } from '@/modules/chat/chat.service';
 import type { ChatUIMessage } from '@/modules/chat/chat.types';
@@ -78,6 +79,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
           name: 'Cash',
           type: 'cash',
           balance: '1000000',
+          balanceUnits: parseMoneyToUnits('1000000'),
         })
         .returning();
 
@@ -93,6 +95,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
           accountId: acc.id,
           type: 'expense',
           amount: '500000',
+          amountUnits: parseMoneyToUnits('500000'),
           currency: 'IDR',
           categoryId: cat?.id ?? 1,
           description: 'Expensive coffee typo',
@@ -103,7 +106,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
       // Deduct 500,000 from account balance
       await db
         .update(financialAccounts)
-        .set({ balance: '500000' })
+        .set({ balance: '500000', balanceUnits: parseMoneyToUnits('500000') })
         .where(eq(financialAccounts.id, acc.id));
 
       // User says: "Typo, make it 50k" -> update_transaction with amount: 50000
@@ -121,7 +124,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
       const updatedAcc = await db.query.financialAccounts.findFirst({
         where: (fa, { eq }) => eq(fa.id, acc.id),
       });
-      expect(Number(updatedAcc?.balance)).toBe(950000);
+      expect(unitsToNumber(updatedAcc?.balanceUnits ?? 0)).toBe(950000);
     });
 
     it('returns exact accountName on add_transaction when default account is used', async () => {
@@ -132,6 +135,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
         name: 'Dompet Utama',
         type: 'cash',
         balance: '50000',
+        balanceUnits: parseMoneyToUnits('50000'),
         isDefault: true,
       });
 
@@ -163,6 +167,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
           name: 'Cash',
           type: 'cash',
           balance: '100000',
+          balanceUnits: parseMoneyToUnits('100000'),
         })
         .returning();
 
@@ -173,6 +178,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
           name: 'BCA',
           type: 'bank',
           balance: '500000',
+          balanceUnits: parseMoneyToUnits('500000'),
         })
         .returning();
 
@@ -188,6 +194,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
           accountId: cashAcc.id,
           type: 'expense',
           amount: '40000',
+          amountUnits: parseMoneyToUnits('40000'),
           currency: 'IDR',
           categoryId: cat?.id ?? 1,
           description: 'Lunch',
@@ -197,7 +204,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
 
       await db
         .update(financialAccounts)
-        .set({ balance: '60000' })
+        .set({ balance: '60000', balanceUnits: parseMoneyToUnits('60000') })
         .where(eq(financialAccounts.id, cashAcc.id));
 
       // User says: "Actually it was from BCA"
@@ -216,8 +223,8 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
         where: (fa, { eq }) => eq(fa.id, bankAcc.id),
       });
 
-      expect(Number(updatedCash?.balance)).toBe(100000);
-      expect(Number(updatedBca?.balance)).toBe(460000);
+      expect(unitsToNumber(updatedCash?.balanceUnits ?? 0)).toBe(100000);
+      expect(unitsToNumber(updatedBca?.balanceUnits ?? 0)).toBe(460000);
     });
   });
 
@@ -232,6 +239,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
           name: 'GoPay',
           type: 'e-wallet',
           balance: '200000',
+          balanceUnits: parseMoneyToUnits('200000'),
         })
         .returning();
 
@@ -247,6 +255,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
           accountId: acc.id,
           type: 'expense',
           amount: '75000',
+          amountUnits: parseMoneyToUnits('75000'),
           currency: 'IDR',
           categoryId: cat?.id ?? 1,
           description: 'Accidental purchase',
@@ -256,7 +265,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
 
       await db
         .update(financialAccounts)
-        .set({ balance: '125000' })
+        .set({ balance: '125000', balanceUnits: parseMoneyToUnits('125000') })
         .where(eq(financialAccounts.id, acc.id));
 
       // User says: "Cancel that last expense"
@@ -275,7 +284,7 @@ describe('Chat Conversational Memory & Transaction Correction', () => {
       const updatedAcc = await db.query.financialAccounts.findFirst({
         where: (fa, { eq }) => eq(fa.id, acc.id),
       });
-      expect(Number(updatedAcc?.balance)).toBe(200000);
+      expect(unitsToNumber(updatedAcc?.balanceUnits ?? 0)).toBe(200000);
     });
   });
 

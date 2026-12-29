@@ -34,6 +34,7 @@ const queryParams = z.object({
     'transaction_count',
     'recent_transactions',
     'category_breakdown',
+    'account_balances',
   ]),
   filters: queryFiltersSchema,
 });
@@ -82,7 +83,8 @@ export function buildChatTools(userId: string, timezone: string = 'Asia/Jakarta'
         ),
     }),
     query_finances: tool({
-      description: 'Query existing transactions to answer user questions about their finances.',
+      description:
+        "Query existing transactions or account balances to answer user questions about their finances. Use queryType 'account_balances' for checking account balances.",
       inputSchema: queryParams,
       execute: async (args: z.infer<typeof queryParams>) =>
         runTool('query_finances', args, a => handleQuery(a.queryType, a.filters, userId, timezone)),

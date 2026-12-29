@@ -10,6 +10,7 @@ import {
   user,
   verification,
 } from '@/db/schema';
+import { parseMoneyToUnits } from '@/lib/money';
 import { auth } from '@/modules/auth';
 
 async function clearDatabase(): Promise<void> {
@@ -76,13 +77,16 @@ async function createTransaction(
   const sessionData = (await whoami.json()) as { user: { id: string } };
   const userId = sessionData.user.id;
 
+  const amount = (data.amount as number) ?? 25000;
   const [row] = await db
     .insert(transactions)
     .values({
       userId,
       accountId: accountId as string,
       type: (data.type as 'expense' | 'income') ?? 'expense',
-      amount: ((data.amount as number) ?? 25000).toString(),
+      kind: (data.kind as 'regular' | 'transfer') ?? 'regular',
+      amount: amount.toString(),
+      amountUnits: parseMoneyToUnits(amount),
       currency: (data.currency as string) ?? 'IDR',
       categoryId: (data.categoryId as number) ?? cat?.id ?? 0,
       description: (data.description as string) ?? 'Test coffee',
@@ -439,6 +443,7 @@ describe('Transactions API', () => {
         accountId: null,
         type: 'expense',
         amount: '25000',
+        amountUnits: parseMoneyToUnits('25000'),
         currency: 'IDR',
         categoryId: cat.id,
         description: 'No account coffee',
@@ -1104,5 +1109,170 @@ describe('Transactions API', () => {
     };
     expect(bodySame.data.spendingChanges.increases).toEqual([]);
     expect(bodySame.data.spendingChanges.decreases).toEqual([]);
+  });
+
+  it('keeps fractional create, update, and delete exact on the linked account', async () => {
+    const cookies = await getAuthCookies(`tx-fractional-${Date.now()}@example.com`);
+    const [cat] = await db
+      .insert(categories)
+      .values({ name: `fractional-${Date.now()}`, label: 'Fractional' })
+      .returning();
+    const accountRes = await app.handle(
+      new Request('http://localhost/api/financial-accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookies },
+        body: JSON.stringify({
+          name: 'FractionalBank',
+          type: 'bank',
+          initialBalance: 10.3,
+        }),
+      }),
+    );
+    const account = ((await accountRes.json()) as { data: { id: string; balance: number } }).data;
+    expect(account.balance).toBe(10.3);
+
+    const createRes = await app.handle(
+      new Request('http://localhost/api/transactions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookies },
+        body: JSON.stringify({
+          type: 'expense',
+          amount: 0.1,
+          currency: 'IDR',
+          categoryId: cat.id,
+          description: 'Fractional coffee',
+          date: '2026-10-01T10:00:00.000Z',
+          accountId: account.id,
+        }),
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { data: { id: string; amount: number } }).data;
+    expect(created.amount).toBe(0.1);
+
+    const readBalance = async (): Promise<number> => {
+      const res = await app.handle(
+        new Request('http://localhost/api/financial-accounts', { headers: { Cookie: cookies } }),
+      );
+      const data = ((await res.json()) as { data: Array<{ id: string; balance: number }> }).data;
+      return data.find(item => item.id === account.id)?.balance ?? Number.NaN;
+    };
+    expect(await readBalance()).toBe(10.2);
+
+    const updateRes = await app.handle(
+      new Request(`http://localhost/api/transactions/${created.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: cookies },
+        body: JSON.stringify({ amount: 0.2 }),
+      }),
+    );
+    expect(updateRes.status).toBe(200);
+    expect(await readBalance()).toBe(10.1);
+
+    const deleteRes = await app.handle(
+      new Request(`http://localhost/api/transactions/${created.id}`, {
+        method: 'DELETE',
+        headers: { Cookie: cookies },
+      }),
+    );
+    expect(deleteRes.status).toBe(204);
+    expect(await readBalance()).toBe(10.3);
+  });
+
+  it('excludes transfer rows from list summaries and dashboard statistics', async () => {
+    const cookies = await getAuthCookies(`tx-transfer-stats-${Date.now()}@example.com`);
+    const acct = await createAccount(cookies, 'StatsTransferBank');
+    const [regularCat] = await db
+      .insert(categories)
+      .values({ name: `regular-${Date.now()}`, label: 'Regular' })
+      .returning();
+    let transferCat = await db.query.categories.findFirst({
+      where: (c, { eq }) => eq(c.name, 'transfer'),
+    });
+    if (!transferCat) {
+      [transferCat] = await db
+        .insert(categories)
+        .values({ name: 'transfer', label: 'Transfer' })
+        .returning();
+    }
+
+    await createTransaction(cookies, {
+      accountId: acct.id,
+      type: 'income',
+      amount: 150000,
+      categoryId: regularCat.id,
+      date: new Date().toISOString(),
+      description: 'Salary',
+    });
+    await createTransaction(cookies, {
+      accountId: acct.id,
+      type: 'expense',
+      amount: 30000,
+      categoryId: regularCat.id,
+      date: new Date().toISOString(),
+      description: 'Coffee',
+    });
+    await createTransaction(cookies, {
+      accountId: acct.id,
+      type: 'expense',
+      kind: 'transfer',
+      amount: 50000,
+      categoryId: transferCat.id,
+      date: new Date().toISOString(),
+      description: 'Transfer to Bank',
+    });
+    await createTransaction(cookies, {
+      accountId: acct.id,
+      type: 'income',
+      kind: 'transfer',
+      amount: 50000,
+      categoryId: transferCat.id,
+      date: new Date().toISOString(),
+      description: 'Transfer from Cash',
+    });
+
+    const listRes = await app.handle(
+      new Request('http://localhost/api/transactions', { headers: { Cookie: cookies } }),
+    );
+    const listBody = (await listRes.json()) as {
+      data: unknown[];
+      meta: {
+        total: number;
+        summary: { totalIncome: number; totalExpense: number; netCashflow: number };
+      };
+    };
+    expect(listBody.data).toHaveLength(4);
+    expect(listBody.meta.total).toBe(4);
+    expect(listBody.meta.summary).toEqual({
+      totalIncome: 150000,
+      totalExpense: 30000,
+      netCashflow: 120000,
+    });
+
+    const statsRes = await app.handle(
+      new Request(
+        `http://localhost/api/transactions/stats?from=${new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10)}&to=${new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10)}`,
+        { headers: { Cookie: cookies } },
+      ),
+    );
+    const statsBody = (await statsRes.json()) as {
+      data: {
+        summary: {
+          totalIncome: number;
+          totalExpense: number;
+          netSavings: number;
+          savingsRate: number;
+        };
+        categories: Array<{ label: string; amount: number }>;
+      };
+    };
+    expect(statsBody.data.summary).toEqual({
+      totalIncome: 150000,
+      totalExpense: 30000,
+      netSavings: 120000,
+      savingsRate: 80,
+    });
+    expect(statsBody.data.categories.map(item => item.label)).toEqual(['Regular']);
+    expect(statsBody.data.categories[0].amount).toBe(30000);
   });
 });

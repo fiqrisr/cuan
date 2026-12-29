@@ -1,5 +1,6 @@
 import { db } from '@/db';
 import { BadRequestError } from '@/lib/error';
+import { unitsToNumber } from '@/lib/money';
 import { logger } from '@/middleware/logger';
 import { transactionService } from '@/modules/transaction/transaction.service';
 
@@ -31,7 +32,7 @@ export async function handleDeleteTransaction(params: DeleteTransactionParams, u
   const deletedInfo = {
     id: target.id,
     description: target.description,
-    amount: Number(target.amount),
+    amount: unitsToNumber(target.amountUnits),
     currency: target.currency,
     type: target.type,
   };

@@ -7,8 +7,19 @@ import { financialAccountService } from '@/modules/financial-account/financial-a
 import { transactionService } from '@/modules/transaction/transaction.service';
 import type { extractedTransactionSchema } from '../chat.ai-schema';
 import { formatLocalDate } from '../chat.prompt';
+
+type ExtractedTransaction = z.infer<typeof extractedTransactionSchema>;
+
+type ResolvedTransaction = {
+  input: ExtractedTransaction;
+  accountId?: string;
+  accountName: string | null;
+  categoryId: number;
+  date: Date;
+};
+
 export async function handleAddTransaction(
-  transactionsParams: z.infer<typeof extractedTransactionSchema>[],
+  transactionsParams: ExtractedTransaction[],
   userId: string,
   timezone: string = 'Asia/Jakarta',
 ) {
@@ -16,81 +27,81 @@ export async function handleAddTransaction(
     { event: 'handle_add_transaction', transactionCount: transactionsParams.length },
     'adding transactions from chat',
   );
-  const saved: SavedTransaction[] = [];
 
+  const resolved: ResolvedTransaction[] = [];
   for (const tx of transactionsParams) {
-    const result = await processSingleTransaction(tx, userId, timezone);
-    if ('error' in result) {
-      logger.warn(
-        { event: 'add_transaction_failed', reason: result.error, transaction: tx },
-        'failed to process single transaction',
-      );
-      // If one fails, we throw so the LLM knows it failed
-      throw new BadRequestError(result.error);
-    }
-    saved.push(result.saved);
-  }
+    let accountId: string | undefined;
+    let accountName: string | null = null;
 
-  return { savedTransactions: saved };
-}
-
-async function processSingleTransaction(
-  tx: z.infer<typeof extractedTransactionSchema>,
-  userId: string,
-  timezone: string = 'Asia/Jakarta',
-): Promise<{ error: string } | { saved: SavedTransaction }> {
-  let accountId: string | null = null;
-  let accountName: string | null = null;
-  if (tx.accountName) {
-    const acct = await financialAccountService.getByName(tx.accountName, userId);
-    if (acct) {
+    if (tx.accountName) {
+      const acct = await financialAccountService.getByName(tx.accountName, userId);
+      if (!acct) {
+        throw new BadRequestError(`Financial account '${tx.accountName}' not found.`);
+      }
       accountId = acct.id;
       accountName = acct.name;
+    } else {
+      const defaultAcct = await financialAccountService.getDefault(userId);
+      if (defaultAcct) {
+        accountId = defaultAcct.id;
+        accountName = defaultAcct.name;
+      }
     }
-  }
-  if (!accountId) {
-    const defaultAcct = await financialAccountService.getDefault(userId);
-    if (defaultAcct) {
-      accountId = defaultAcct.id;
-      accountName = defaultAcct.name;
+
+    const cat = await db.query.categories.findFirst({
+      where: (c, { eq, and, or, isNull }) =>
+        and(eq(c.name, tx.category), or(eq(c.userId, userId), isNull(c.userId))),
+    });
+    if (!cat) {
+      logger.warn({ event: 'category_not_found', category: tx.category }, 'category not found');
+      throw new BadRequestError(`Category '${tx.category}' not found.`);
     }
-  }
 
-  const cat = await db.query.categories.findFirst({
-    where: (c, { eq, and, or, isNull }) =>
-      and(eq(c.name, tx.category), or(eq(c.userId, userId), isNull(c.userId))),
-  });
-  if (!cat) {
-    logger.warn({ event: 'category_not_found', category: tx.category }, 'category not found');
-    return { error: `Category '${tx.category}' not found.` };
-  }
+    const date = new Date(tx.date);
+    if (Number.isNaN(date.getTime())) {
+      throw new BadRequestError('Invalid transaction date.');
+    }
 
-  const created = await transactionService.create({
-    userId,
-    accountId: accountId ?? undefined,
-    type: tx.type,
-    amount: tx.amount,
-    currency: tx.currency,
-    categoryId: cat.id,
-    description: tx.description,
-    date: new Date(tx.date),
-  });
-
-  return {
-    saved: {
-      id: created.id,
-      userId: created.userId,
-      accountId: created.accountId,
+    resolved.push({
+      input: tx,
+      accountId,
       accountName,
-      type: created.type as 'expense' | 'income',
-      amount: created.amount,
-      currency: created.currency,
-      category: created.category ?? cat.label,
-      description: created.description,
-      date: created.date,
-      localDate: formatLocalDate(created.date, timezone),
-      createdAt: created.createdAt,
-      updatedAt: created.updatedAt,
-    },
-  };
+      categoryId: cat.id,
+      date,
+    });
+  }
+
+  const created = await transactionService.createMany(
+    resolved.map(item => ({
+      userId,
+      accountId: item.accountId,
+      type: item.input.type,
+      amount: item.input.amount,
+      currency: item.input.currency,
+      categoryId: item.categoryId,
+      description: item.input.description,
+      date: item.date,
+    })),
+  );
+
+  const saved: SavedTransaction[] = created.map((transaction, index) => {
+    const item = resolved[index];
+    return {
+      id: transaction.id,
+      userId: transaction.userId,
+      accountId: transaction.accountId,
+      accountName: item.accountName,
+      type: transaction.type as 'expense' | 'income',
+      amount: transaction.amount,
+      currency: transaction.currency,
+      category: transaction.category ?? item.input.category,
+      description: transaction.description,
+      date: transaction.date,
+      localDate: formatLocalDate(transaction.date, timezone),
+      createdAt: transaction.createdAt,
+      updatedAt: transaction.updatedAt,
+    };
+  });
+
+  return { savedTransactions: saved };
 }

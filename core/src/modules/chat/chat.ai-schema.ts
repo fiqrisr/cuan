@@ -1,14 +1,20 @@
 import { z } from 'zod';
+import { parsePositiveMoneyToUnits } from '@/lib/money';
+
+function amountSchema() {
+  return z.union([z.number(), z.string()]).transform(value => {
+    try {
+      parsePositiveMoneyToUnits(value);
+    } catch {
+      throw new Error('amount must be a positive number with at most 4 decimal places');
+    }
+    return value;
+  });
+}
 
 export const extractedTransactionSchema = z.object({
   type: z.enum(['expense', 'income']).describe('Whether this is an expense or income'),
-  amount: z.union([z.number(), z.string()]).transform(value => {
-    const parsed = typeof value === 'string' ? Number(value) : value;
-    if (Number.isNaN(parsed) || parsed <= 0) {
-      throw new Error('amount must be a positive number');
-    }
-    return parsed;
-  }),
+  amount: amountSchema(),
   currency: z.string().length(3).default('IDR').describe('3-letter ISO code, default IDR'),
   category: z.string().describe('Exact category name provided in the context'),
   description: z.string().min(1).describe('Short summary of the transaction'),
@@ -32,6 +38,13 @@ export const queryFiltersSchema = z.object({
     .optional(),
   category: z.string().optional(),
   accountName: z.string().optional(),
+  currency: z
+    .string()
+    .trim()
+    .transform(value => value.toUpperCase())
+    .pipe(z.string().length(3))
+    .optional()
+    .describe('3-letter ISO currency filter, default IDR'),
   type: z.enum(['expense', 'income']).optional(),
   limit: z.number().int().positive().optional().default(10),
 });
@@ -44,13 +57,7 @@ export const transferFundsSchema = z.object({
     .string()
     .min(1)
     .describe('Name of the destination account where money goes to'),
-  amount: z.union([z.number(), z.string()]).transform(value => {
-    const parsed = typeof value === 'string' ? Number(value) : value;
-    if (Number.isNaN(parsed) || parsed <= 0) {
-      throw new Error('amount must be a positive number');
-    }
-    return parsed;
-  }),
+  amount: amountSchema(),
   currency: z.string().length(3).default('IDR').describe('3-letter ISO code, default IDR'),
   date: z
     .string()
@@ -67,17 +74,7 @@ export const updateTransactionSchema = z.object({
     .describe(
       'The UUID of the transaction to update if known from context/previous turns, or omit to target the most recent transaction.',
     ),
-  amount: z
-    .union([z.number(), z.string()])
-    .transform(value => {
-      const parsed = typeof value === 'string' ? Number(value) : value;
-      if (Number.isNaN(parsed) || parsed <= 0) {
-        throw new Error('amount must be a positive number');
-      }
-      return parsed;
-    })
-    .optional()
-    .describe('The corrected or updated amount of the transaction.'),
+  amount: amountSchema().optional().describe('The corrected or updated amount of the transaction.'),
   category: z.string().optional().describe('The updated category name if being changed.'),
   accountName: z
     .string()

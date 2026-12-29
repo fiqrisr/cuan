@@ -29,6 +29,13 @@
       "when": 1798533599883,
       "tag": "0003_chat_message_parts_and_state",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798537232956,
+      "tag": "0004_misty_amazoness",
+      "breakpoints": true
     }
   ]
 }

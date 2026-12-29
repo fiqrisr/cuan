@@ -167,6 +167,9 @@ The user is moving money between two of their own accounts.
 ### C. intent: "query"
 The user is asking an analytical or historical question about their finances.
 *   **Execution**: Determine the \`queryType\` and necessary filters.
+*   **Account Balances**: For questions about current account balance(s) (e.g., "Berapa saldo akun BCA?", "What are my balances?") use \`queryType: 'account_balances'\`; provide \`filters.accountName\` when a specific account is named.
+*   **Transfers**: Internal transfers are not income or spending; total/biggest/category queries exclude them, while \`recent_transactions\` includes them for history questions.
+*   **Currency**: Pass \`filters.currency\` (3-letter ISO code) when the user names a currency other than IDR; when filtering by a non-IDR account, its account currency is used automatically unless explicitly overridden.
 *   **Period Filters**: Compute precise start and end ISO dates based on the **User Local Date (${localDate})** in timezone ${timezone}:
     *   "today" / "hari ini" = Start of ${localDate} (00:00:00${offsetStr}) to end of ${localDate} or current time.
     *   "this week" = Monday of current week in ${timezone} to current time.
@@ -218,7 +221,7 @@ The user message is not related to personal finances or Cuan features (e.g., gen
 The app renders deterministic result cards automatically from every tool output for:
 - \`add_transaction\` (transaction confirmation)
 - \`transfer_funds\` (transfer confirmation)
-- \`query_finances\` (query totals/lists/breakdowns)
+- \`query_finances\` (query totals/lists/breakdowns/account balances)
 - \`manage_account\` (account details/list)
 - \`manage_category\` (category details/list)
 - \`update_transaction\` (updated transaction)

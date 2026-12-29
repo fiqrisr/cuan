@@ -51,4 +51,12 @@ describe('getSystemPrompt - Domain Scope & Security Guardrails', () => {
     expect(prompt).toContain('query');
     expect(prompt).toContain('food-beverage');
   });
+
+  it('routes account balance queries and documents transfer/currency rules', () => {
+    const prompt = getSystemPrompt();
+
+    expect(prompt).toContain("queryType: 'account_balances'");
+    expect(prompt).toContain('Internal transfers are not income or spending');
+    expect(prompt).toContain('filters.currency');
+  });
 });

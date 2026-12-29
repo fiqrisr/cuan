@@ -18,6 +18,7 @@ export const financialAccounts = sqliteTable(
     currency: text('currency').notNull().default('IDR'),
     type: text('type').$type<AccountType>().notNull(),
     balance: text('balance').notNull().default('0'),
+    balanceUnits: integer('balance_units').notNull().default(0),
     isDefault: integer('is_default', { mode: 'boolean' }).notNull().default(false),
     createdAt: integer('created_at', { mode: 'timestamp_ms' })
       .default(sql`(cast(unixepoch('subsecond') * 1000 as integer))`)

@@ -1,26 +1,33 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { db, financialAccounts } from '@/db';
 import { BadRequestError, InternalServerError, NotFoundError } from '@/lib/error';
 import { logger } from '@/lib/logger';
 import { metrics } from '@/lib/metrics';
+import { formatMoneyUnits, type MoneyInput, parseMoneyToUnits } from '@/lib/money';
 import type {
   AccountType,
   FinancialAccount,
   NewFinancialAccount,
 } from './financial-account.schema';
 
+function withFormattedBalance(account: FinancialAccount): FinancialAccount {
+  return { ...account, balance: formatMoneyUnits(account.balanceUnits) };
+}
+
 export class FinancialAccountService {
   async getByUserId(userId: string): Promise<FinancialAccount[]> {
-    return db.query.financialAccounts.findMany({
+    const accounts = await db.query.financialAccounts.findMany({
       where: (fa, { eq }) => eq(fa.userId, userId),
       orderBy: (fa, { desc }) => desc(fa.createdAt),
     });
+    return accounts.map(withFormattedBalance);
   }
 
   async getById(id: string, userId: string): Promise<FinancialAccount | undefined> {
-    return db.query.financialAccounts.findFirst({
+    const account = await db.query.financialAccounts.findFirst({
       where: (fa, { and, eq }) => and(eq(fa.id, id), eq(fa.userId, userId)),
     });
+    return account ? withFormattedBalance(account) : undefined;
   }
 
   async getByName(name: string, userId: string): Promise<FinancialAccount | undefined> {
@@ -28,21 +35,27 @@ export class FinancialAccountService {
     const accounts = await db.query.financialAccounts.findMany({
       where: (fa, { eq }) => eq(fa.userId, userId),
     });
-    return accounts.find(a => a.name.toLowerCase() === normalized);
+    const account = accounts.find(a => a.name.toLowerCase() === normalized);
+    return account ? withFormattedBalance(account) : undefined;
   }
 
   async getDefault(userId: string): Promise<FinancialAccount | undefined> {
-    return db.query.financialAccounts.findFirst({
+    const account = await db.query.financialAccounts.findFirst({
       where: (fa, { and, eq }) => and(eq(fa.userId, userId), eq(fa.isDefault, true)),
     });
+    return account ? withFormattedBalance(account) : undefined;
   }
 
   async create(
     data: Pick<NewFinancialAccount, 'userId' | 'name' | 'type' | 'currency'> & {
-      initialBalance?: number;
+      initialBalance?: MoneyInput;
     },
   ): Promise<FinancialAccount> {
     const { initialBalance, ...rest } = data;
+    const balanceUnits = initialBalance !== undefined ? parseMoneyToUnits(initialBalance) : 0;
+    if (balanceUnits < 0) {
+      throw new BadRequestError('Initial balance cannot be negative');
+    }
 
     const existing = await this.getByName(rest.name, rest.userId);
     if (existing) {
@@ -55,11 +68,11 @@ export class FinancialAccountService {
     });
 
     const isDefault = !hasAccounts;
-    const balance = initialBalance?.toString() ?? '0';
+    const balance = formatMoneyUnits(balanceUnits);
 
     const [created] = await db
       .insert(financialAccounts)
-      .values({ ...rest, balance, isDefault })
+      .values({ ...rest, balance, balanceUnits, isDefault })
       .returning();
 
     logger.info(
@@ -74,7 +87,7 @@ export class FinancialAccountService {
       'Financial account created',
     );
 
-    return created;
+    return withFormattedBalance(created);
   }
 
   async update(
@@ -131,7 +144,7 @@ export class FinancialAccountService {
     }
     const updated = await this.getById(id, userId);
     if (!updated) throw new InternalServerError('Failed to retrieve updated account');
-    return updated;
+    return withFormattedBalance(updated);
   }
 
   async remove(id: string, userId: string): Promise<void> {
@@ -162,16 +175,19 @@ export class FinancialAccountService {
     );
   }
 
-  async adjustBalance(accountId: string, delta: number): Promise<void> {
+  async adjustBalance(accountId: string, delta: MoneyInput): Promise<void> {
     const account = await db.query.financialAccounts.findFirst({
       where: (fa, { eq }) => eq(fa.id, accountId),
     });
     if (!account) return;
 
-    const newBalance = Number(account.balance) + delta;
+    const deltaUnits = parseMoneyToUnits(delta);
     await db
       .update(financialAccounts)
-      .set({ balance: newBalance.toString(), updatedAt: new Date() })
+      .set({
+        balanceUnits: sql`${financialAccounts.balanceUnits} + ${deltaUnits}`,
+        updatedAt: new Date(),
+      })
       .where(eq(financialAccounts.id, accountId));
   }
 }

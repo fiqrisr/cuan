@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { BadRequestError } from '@/lib/error';
+import type { MoneyInput } from '@/lib/money';
 import { logger } from '@/middleware/logger';
 import { financialAccountService } from '@/modules/financial-account/financial-account.service';
 import type { manageAccountActionSchema } from '../chat.ai-schema';
@@ -9,7 +10,7 @@ type ManageAccountParams = {
   accountName?: string;
   accountType?: string;
   currency?: string;
-  initialBalance?: number;
+  initialBalance?: MoneyInput;
 };
 
 export async function handleManageAccount(params: ManageAccountParams, userId: string) {
