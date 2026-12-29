@@ -1,20 +1,16 @@
-export type ChatMessageRole = 'user' | 'assistant';
+import type { UIMessage } from 'ai';
 
-export type ToolCallStatus = 'running' | 'done' | 'error';
+export type ChatUIMessage = UIMessage;
+export type ChatPart = UIMessage['parts'][number];
+export type ChatToolPart = Extract<ChatPart, { toolCallId: string }>;
 
-export type ToolCall = {
-  id: string;
-  name: string;
-  status: ToolCallStatus;
-};
+export function isChatToolPart(part: ChatPart): part is ChatToolPart {
+  return 'toolCallId' in part && typeof part.toolCallId === 'string';
+}
 
-export type ChatMessage = {
-  id: string;
-  role: ChatMessageRole;
-  content: string;
-  reasoning?: string;
-  reasoningId?: string;
-  toolCalls?: ToolCall[];
-  isStreaming?: boolean;
-  error?: string;
-};
+export function getChatToolName(part: ChatToolPart): string {
+  if ('toolName' in part && typeof part.toolName === 'string') {
+    return part.toolName;
+  }
+  return part.type.startsWith('tool-') ? part.type.slice('tool-'.length) : part.type;
+}

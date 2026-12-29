@@ -1,33 +1,138 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import { Chat } from '@ai-sdk/react';
+import type { UIMessage } from 'ai';
 import { API_BASE_URL } from '../../../core/http';
-import type { ChatMessage } from '../types';
-import { applyChatStreamEvent, type ChatStreamEvent, streamChat } from './use-chat-stream';
+import {
+  buildChatRequestBody,
+  createChatTransport,
+  deleteChatMessages,
+  loadChatMessages,
+  prepareChatStreamRequest,
+} from './use-chat-stream';
 
-describe('streamChat', () => {
+function userMessage(id: string, text: string): UIMessage {
+  return { id, role: 'user', parts: [{ type: 'text', text }] };
+}
+
+function assistantMessage(id: string, text: string): UIMessage {
+  return { id, role: 'assistant', parts: [{ type: 'text', text }] };
+}
+
+describe('chat request helpers', () => {
+  test('extracts the latest user text and resolves locale/timezone', () => {
+    const messages = [
+      userMessage('u-1', 'older message'),
+      assistantMessage('a-1', 'older reply'),
+      userMessage('u-2', 'newest message'),
+      assistantMessage('a-2', 'ignored assistant text'),
+    ];
+
+    const body = buildChatRequestBody(messages, 'en-US', 'Asia/Jakarta');
+
+    expect(body).toEqual({
+      message: 'newest message',
+      locale: 'en',
+      timezone: 'Asia/Jakarta',
+    });
+  });
+
+  test('builds transport request headers with request id and timezone', () => {
+    const prepared = prepareChatStreamRequest([userMessage('u-1', 'hello')]);
+
+    expect(prepared.body.message).toBe('hello');
+    expect(prepared.headers['x-request-id']).toBeDefined();
+    expect(prepared.headers['x-timezone']).toBeDefined();
+    expect(prepared.headers['Content-Type']).toBe('application/json');
+  });
+
+  test('throws when messages have no user text', () => {
+    expect(() => buildChatRequestBody([assistantMessage('a-1', 'hi')], 'en', 'UTC')).toThrow(
+      'No user message text',
+    );
+  });
+});
+
+describe('chat history helpers', () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
     globalThis.fetch = originalFetch;
   });
 
-  test('calls fetch with API_BASE_URL, POST, JSON content type, and credentials include', async () => {
-    let capturedUrl: string | URL | Request = '';
-    let capturedInit: RequestInit | undefined;
-
-    const stream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(
-          new TextEncoder().encode(
-            'data: {"type":"text-delta","id":"1","delta":"Hi"}\n\ndata: [DONE]\n\n',
-          ),
-        );
-        controller.close();
-      },
+  test('loads saved UIMessage history from GET /api/chat/messages', async () => {
+    const saved = [userMessage('u-1', 'Hello'), assistantMessage('a-1', 'Hi!')];
+    const mocked = mock((url: string | URL | Request, init?: RequestInit) => {
+      expect(String(url)).toBe(`${API_BASE_URL}/api/chat/messages`);
+      expect(init?.credentials).toBe('include');
+      return Promise.resolve(
+        new Response(JSON.stringify({ data: [...saved, { malformed: true }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
     });
+    globalThis.fetch = mocked as unknown as typeof fetch;
 
+    const messages = await loadChatMessages();
+
+    expect(messages).toEqual(saved);
+  });
+
+  test('throws when loading history fails', async () => {
+    globalThis.fetch = mock(() =>
+      Promise.resolve(new Response('nope', { status: 500 })),
+    ) as unknown as typeof fetch;
+
+    await expect(loadChatMessages()).rejects.toThrow('Failed to load chat history (500)');
+  });
+
+  test('deletes chat history with DELETE /api/chat/messages', async () => {
+    let capturedUrl = '';
+    let capturedMethod = '';
     globalThis.fetch = mock((url: string | URL | Request, init?: RequestInit) => {
-      capturedUrl = url;
-      capturedInit = init;
+      capturedUrl = String(url);
+      capturedMethod = init?.method ?? '';
+      return Promise.resolve(new Response(JSON.stringify({ success: true }), { status: 200 }));
+    }) as unknown as typeof fetch;
+
+    await deleteChatMessages();
+
+    expect(capturedUrl).toBe(`${API_BASE_URL}/api/chat/messages`);
+    expect(capturedMethod).toBe('DELETE');
+  });
+});
+
+describe('chat transport lifecycle', () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test('passes the abort signal to fetch and preserves partial messages on stop', async () => {
+    const encoder = new TextEncoder();
+    const fetchStarted = Promise.withResolvers<AbortSignal | undefined>();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+    globalThis.fetch = mock((_url: string | URL | Request, init?: RequestInit) => {
+      fetchStarted.resolve(init?.signal ?? undefined);
+      expect(init?.credentials).toBe('include');
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          controller.enqueue(
+            encoder.encode(
+              [
+                'data: {"type":"start","messageId":"assistant-1"}',
+                'data: {"type":"start-step"}',
+                'data: {"type":"text-start","id":"text-1"}',
+                'data: {"type":"text-delta","id":"text-1","delta":"Partial"}',
+                '',
+              ].join('\n\n'),
+            ),
+          );
+        },
+      });
       return Promise.resolve(
         new Response(stream, {
           status: 200,
@@ -36,187 +141,79 @@ describe('streamChat', () => {
       );
     }) as unknown as typeof fetch;
 
-    const events: ChatStreamEvent[] = [];
-    const controller = new AbortController();
+    const chat = new Chat<UIMessage>({ transport: createChatTransport() });
+    const sendPromise = chat.sendMessage({ text: 'hello' });
+    const capturedSignal = await fetchStarted.promise;
 
-    await streamChat('test message', 'en', event => events.push(event), controller.signal);
+    let assistantText = '';
+    for (let attempt = 0; attempt < 50 && !assistantText; attempt++) {
+      await Promise.resolve();
+      const assistant = chat.messages.find(message => message.role === 'assistant');
+      assistantText =
+        assistant?.parts
+          .filter(part => part.type === 'text')
+          .map(part => part.text)
+          .join('') ?? '';
+    }
+    expect(assistantText).toContain('Partial');
 
-    expect(capturedUrl).toBe(`${API_BASE_URL}/api/chat/stream`);
-    expect(capturedInit?.method).toBe('POST');
-    expect(capturedInit?.credentials).toBe('include');
-    expect(capturedInit?.headers).toMatchObject({ 'Content-Type': 'application/json' });
-    const requestHeaders = (capturedInit?.headers ?? {}) as Record<string, string>;
-    expect(requestHeaders['x-request-id']).toBeDefined();
-    expect(requestHeaders['x-timezone']).toBeDefined();
-    const parsedBody = JSON.parse(capturedInit?.body as string);
-    expect(parsedBody.message).toBe('test message');
-    expect(parsedBody.locale).toBe('en');
-    expect(parsedBody.timezone).toBeDefined();
-    expect(events).toEqual([{ type: 'text-delta', id: '1', delta: 'Hi' }]);
+    expect(capturedSignal).toBeDefined();
+    await chat.stop();
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(chat.messages.find(message => message.role === 'user')?.parts).toEqual([
+      { type: 'text', text: 'hello' },
+    ]);
+
+    try {
+      streamController?.enqueue(
+        encoder.encode('data: {"type":"text-delta","id":"text-1","delta":"Late"}\n\n'),
+      );
+    } catch {
+      // The stream may already be cancelled by the abort.
+    }
+    await sendPromise.catch(() => {});
+
+    const assistantAfterAbort = chat.messages.find(message => message.role === 'assistant');
+    const textAfterAbort =
+      assistantAfterAbort?.parts
+        .filter(part => part.type === 'text')
+        .map(part => part.text)
+        .join('') ?? '';
+    expect(textAfterAbort).toContain('Partial');
+    expect(textAfterAbort).not.toContain('Late');
   });
 
-  test('throws error and captures status code when response is not ok', async () => {
-    globalThis.fetch = mock(() => {
+  test('stops the active stream before clearing and keeps messages empty', async () => {
+    const encoder = new TextEncoder();
+    const fetchStarted = Promise.withResolvers<AbortSignal | undefined>();
+
+    globalThis.fetch = mock((url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith('/api/chat/messages')) {
+        expect(init?.method).toBe('DELETE');
+        return Promise.resolve(new Response(JSON.stringify({ success: true }), { status: 200 }));
+      }
+      fetchStarted.resolve(init?.signal ?? undefined);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"type":"start","messageId":"a-1"}\n\n'));
+        },
+      });
       return Promise.resolve(
-        new Response('Method Not Allowed', {
-          status: 405,
-          statusText: 'Method Not Allowed',
-        }),
+        new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
       );
     }) as unknown as typeof fetch;
 
-    const events: ChatStreamEvent[] = [];
-    const controller = new AbortController();
+    const chat = new Chat<UIMessage>({ transport: createChatTransport() });
+    const sendPromise = chat.sendMessage({ text: 'hello' });
+    const signal = await fetchStarted.promise;
 
-    await expect(
-      streamChat('test message', 'en', event => events.push(event), controller.signal),
-    ).rejects.toThrow('Chat request failed (405): Method Not Allowed');
-  });
-});
+    await chat.stop();
+    await deleteChatMessages();
+    chat.messages = [];
 
-describe('applyChatStreamEvent', () => {
-  const initialMessage: ChatMessage = {
-    id: 'ai-1',
-    role: 'assistant',
-    content: '',
-    toolCalls: [],
-    isStreaming: true,
-  };
-
-  test('appends text on text-delta event', () => {
-    const m1 = applyChatStreamEvent(initialMessage, {
-      type: 'text-delta',
-      id: 't-1',
-      delta: 'Hello',
-    });
-    expect(m1.content).toBe('Hello');
-
-    const m2 = applyChatStreamEvent(m1, {
-      type: 'text-delta',
-      id: 't-2',
-      delta: ' world!',
-    });
-    expect(m2.content).toBe('Hello world!');
-  });
-
-  test('accumulates reasoning deltas on reasoning events', () => {
-    const m1 = applyChatStreamEvent(initialMessage, {
-      type: 'reasoning-start',
-      id: 'r-1',
-    });
-    expect(m1.reasoning).toBe('');
-    expect(m1.reasoningId).toBe('r-1');
-
-    const m2 = applyChatStreamEvent(m1, {
-      type: 'reasoning-delta',
-      id: 'r-1',
-      delta: 'Thinking...',
-    });
-    expect(m2.reasoning).toBe('Thinking...');
-  });
-
-  test('does not wipe content or reasoning on start-step event', () => {
-    const existingMessage: ChatMessage = {
-      id: 'ai-1',
-      role: 'assistant',
-      content: 'Recorded coffee',
-      reasoning: 'Extracted 25k',
-      toolCalls: [{ id: 'tc-1', name: 'add_transaction', status: 'done' }],
-      isStreaming: true,
-    };
-
-    const result = applyChatStreamEvent(existingMessage, { type: 'start-step' });
-    expect(result.content).toBe('Recorded coffee');
-    expect(result.reasoning).toBe('Extracted 25k');
-    expect(result.toolCalls).toEqual([{ id: 'tc-1', name: 'add_transaction', status: 'done' }]);
-  });
-
-  test('registers tool call with running status on tool-input-start', () => {
-    const result = applyChatStreamEvent(initialMessage, {
-      type: 'tool-input-start',
-      toolCallId: 'call-1',
-      toolName: 'add_transaction',
-    });
-
-    expect(result.toolCalls).toEqual([
-      { id: 'call-1', name: 'add_transaction', status: 'running' },
-    ]);
-  });
-
-  test('does not duplicate existing tool call on duplicate tool-input-start', () => {
-    const withTool = applyChatStreamEvent(initialMessage, {
-      type: 'tool-input-start',
-      toolCallId: 'call-1',
-      toolName: 'add_transaction',
-    });
-    const duplicate = applyChatStreamEvent(withTool, {
-      type: 'tool-input-start',
-      toolCallId: 'call-1',
-      toolName: 'add_transaction',
-    });
-
-    expect(duplicate.toolCalls?.length).toBe(1);
-    expect(duplicate.toolCalls?.[0].id).toBe('call-1');
-  });
-
-  test('marks tool call as done on tool-output-available', () => {
-    const withRunningTool: ChatMessage = {
-      ...initialMessage,
-      toolCalls: [{ id: 'call-1', name: 'add_transaction', status: 'running' }],
-    };
-
-    const result = applyChatStreamEvent(withRunningTool, {
-      type: 'tool-output-available',
-      toolCallId: 'call-1',
-    });
-
-    expect(result.toolCalls).toEqual([{ id: 'call-1', name: 'add_transaction', status: 'done' }]);
-  });
-
-  test('marks isStreaming as false on finish event without overwriting tool calls', () => {
-    const withDoneTool: ChatMessage = {
-      ...initialMessage,
-      content: 'All done!',
-      toolCalls: [{ id: 'call-1', name: 'add_transaction', status: 'done' }],
-      isStreaming: true,
-    };
-
-    const result = applyChatStreamEvent(withDoneTool, { type: 'finish' });
-    expect(result.isStreaming).toBe(false);
-    expect(result.toolCalls).toEqual([{ id: 'call-1', name: 'add_transaction', status: 'done' }]);
-  });
-
-  test('marks isStreaming as false and running tools as error on error event', () => {
-    const withRunningTool: ChatMessage = {
-      ...initialMessage,
-      toolCalls: [
-        { id: 'call-1', name: 'add_transaction', status: 'done' },
-        { id: 'call-2', name: 'manage_account', status: 'running' },
-      ],
-      isStreaming: true,
-    };
-
-    const result = applyChatStreamEvent(withRunningTool, {
-      type: 'error',
-      errorText: 'Internal server error',
-    });
-
-    expect(result.isStreaming).toBe(false);
-    expect(result.error).toBe('Internal server error');
-    expect(result.toolCalls).toEqual([
-      { id: 'call-1', name: 'add_transaction', status: 'done' },
-      { id: 'call-2', name: 'manage_account', status: 'error' },
-    ]);
-  });
-
-  test('sets error property when initial message encounters error event without tools', () => {
-    const result = applyChatStreamEvent(initialMessage, {
-      type: 'error',
-      errorText: 'An error occurred.',
-    });
-
-    expect(result.isStreaming).toBe(false);
-    expect(result.error).toBe('An error occurred.');
-    expect(result.content).toBe('');
+    expect(signal?.aborted).toBe(true);
+    expect(chat.messages).toEqual([]);
+    await sendPromise.catch(() => {});
   });
 });

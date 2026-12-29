@@ -26,7 +26,6 @@ export function ChatHeader({ isLoading, onClear, hasMessages }: ChatHeaderProps)
         <button
           type="button"
           onClick={onClear}
-          disabled={isLoading}
           aria-label={t('chat.clear', 'Clear conversation')}
           className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-lg transition-colors disabled:opacity-50 disabled:pointer-events-none cursor-pointer"
         >

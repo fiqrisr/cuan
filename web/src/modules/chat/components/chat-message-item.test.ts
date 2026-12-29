@@ -1,9 +1,9 @@
 import { describe, expect, mock, test } from 'bun:test';
+import type { UIMessage } from 'ai';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
 import '@/core/i18n';
 import i18n from '@/core/i18n';
-import type { ChatMessage } from '../types';
 import { ChatMessageItem } from './chat-message-item';
 import { ChatMessageList } from './chat-message-list';
 
@@ -24,147 +24,158 @@ mock.module('@cuan/ui', () => {
   };
 });
 
-describe('ChatMessageItem', () => {
-  test('renders thinking animation when assistant is actively streaming with empty content and no error', async () => {
-    await i18n.changeLanguage('en');
-    const message: ChatMessage = {
-      id: 'ai-1',
-      role: 'assistant',
-      content: '',
-      isStreaming: true,
-    };
+function textMessage(id: string, role: 'user' | 'assistant', text: string): UIMessage {
+  return { id, role, parts: [{ type: 'text', text }] };
+}
 
-    const html = renderToString(React.createElement(ChatMessageItem, { message }));
+function toolMessage(): UIMessage {
+  return {
+    id: 'assistant-tool',
+    role: 'assistant',
+    parts: [
+      { type: 'step-start' },
+      {
+        type: 'tool-add_transaction',
+        toolCallId: 'call-1',
+        state: 'output-available',
+        input: {
+          transactions: [
+            {
+              type: 'expense',
+              amount: 20000,
+              currency: 'IDR',
+              category: 'food-beverage',
+              description: 'Coffee',
+              date: '2026-06-25T08:00:00.000Z',
+            },
+          ],
+        },
+        output: {
+          savedTransactions: [
+            {
+              id: 'tx-1',
+              type: 'expense',
+              amount: 20000,
+              currency: 'IDR',
+              category: 'Makanan & Minuman',
+              description: 'Coffee',
+              accountName: 'Cash',
+              localDate: '2026-06-25',
+            },
+          ],
+        },
+      },
+    ],
+  };
+}
+
+function toolErrorMessage(): UIMessage {
+  return {
+    id: 'assistant-tool-error',
+    role: 'assistant',
+    parts: [
+      {
+        type: 'tool-add_transaction',
+        toolCallId: 'call-error',
+        state: 'output-error',
+        input: undefined,
+        errorText: "Category 'missing' not found.",
+      },
+    ],
+  };
+}
+
+describe('ChatMessageItem', () => {
+  test('renders thinking animation when active assistant has no parts and no error', async () => {
+    await i18n.changeLanguage('en');
+    const message: UIMessage = { id: 'ai-1', role: 'assistant', parts: [] };
+
+    const html = renderToString(React.createElement(ChatMessageItem, { message, isActive: true }));
+
     expect(html).toContain('Thinking');
     expect(html).toContain('animate-pulse');
   });
 
-  test('does NOT render thinking animation when assistant is not streaming', async () => {
+  test('does NOT render thinking or an empty bubble when assistant is inactive with no parts', async () => {
     await i18n.changeLanguage('en');
-    const message: ChatMessage = {
-      id: 'ai-1',
-      role: 'assistant',
-      content: '',
-      isStreaming: false,
-    };
+    const message: UIMessage = { id: 'ai-1', role: 'assistant', parts: [] };
 
     const html = renderToString(React.createElement(ChatMessageItem, { message }));
+
     expect(html).not.toContain('Thinking');
     expect(html).toBe('');
   });
 
-  test('does NOT render thinking animation when hasGlobalError is true', async () => {
+  test('does NOT render thinking when global error is present', async () => {
     await i18n.changeLanguage('en');
-    const message: ChatMessage = {
-      id: 'ai-1',
-      role: 'assistant',
-      content: '',
-      isStreaming: true,
-    };
+    const message: UIMessage = { id: 'ai-1', role: 'assistant', parts: [] };
 
     const html = renderToString(
-      React.createElement(ChatMessageItem, {
-        message,
-        hasGlobalError: true,
-      }),
+      React.createElement(ChatMessageItem, { message, isActive: true, hasGlobalError: true }),
     );
+
     expect(html).not.toContain('Thinking');
     expect(html).toBe('');
   });
 
-  test('does NOT render thinking animation when message.error is present', async () => {
+  test('renders reasoning before text and uses thought-process label when inactive', async () => {
     await i18n.changeLanguage('en');
-    const message: ChatMessage = {
+    const message: UIMessage = {
       id: 'ai-1',
       role: 'assistant',
-      content: '',
-      isStreaming: true,
-      error: 'An error occurred.',
+      parts: [
+        { type: 'reasoning', id: 'r1', text: 'Thought process detail' },
+        { type: 'text', text: 'Final answer' },
+      ],
     };
 
     const html = renderToString(React.createElement(ChatMessageItem, { message }));
-    expect(html).not.toContain('Thinking');
+
+    expect(html.indexOf('Thought process')).toBeLessThan(html.indexOf('Final answer'));
+    expect(html).toContain('Thought process detail');
   });
 
-  test('does NOT render thinking animation when a tool call has error status', async () => {
+  test('renders a transaction card for a tool-only turn with no assistant text', async () => {
     await i18n.changeLanguage('en');
-    const message: ChatMessage = {
-      id: 'ai-1',
-      role: 'assistant',
-      content: '',
-      isStreaming: true,
-      toolCalls: [{ id: 'tc-1', name: 'add_transaction', status: 'error' }],
-    };
 
-    const html = renderToString(React.createElement(ChatMessageItem, { message }));
-    expect(html).not.toContain('Thinking');
-    expect(html).toContain('Failed');
+    const html = renderToString(React.createElement(ChatMessageItem, { message: toolMessage() }));
+
+    expect(html).toContain('data-tool="add_transaction"');
+    expect(html).toContain('data-state="output-available"');
+    expect(html).toContain('Transaction recorded');
+    expect(html).toContain('Coffee');
+    expect(html).toContain('Makanan &amp; Minuman');
   });
 
-  test('renders message bubble when content is present even during streaming', async () => {
+  test('renders tool error details instead of a blank turn', async () => {
     await i18n.changeLanguage('en');
-    const message: ChatMessage = {
-      id: 'ai-1',
-      role: 'assistant',
-      content: 'Here is your summary.',
-      isStreaming: true,
-    };
 
-    const html = renderToString(React.createElement(ChatMessageItem, { message }));
-    expect(html).toContain('Here is your summary.');
-    expect(html).not.toContain('Thinking');
-  });
+    const html = renderToString(
+      React.createElement(ChatMessageItem, { message: toolErrorMessage() }),
+    );
 
-  test('renders reasoning thought process when present without thinking animation on error', async () => {
-    await i18n.changeLanguage('en');
-    const message: ChatMessage = {
-      id: 'ai-1',
-      role: 'assistant',
-      content: '',
-      reasoning: 'Analyzing transactions',
-      isStreaming: false,
-      error: 'An error occurred.',
-    };
-
-    const html = renderToString(React.createElement(ChatMessageItem, { message }));
-    expect(html).toContain('Thought process');
-    expect(html).toContain('Analyzing transactions');
-    expect(html).not.toContain('Thinking');
-  });
-
-  test('renders user bubble with w-fit max-w-full inside max-w-[85%] container to avoid premature line breaks', async () => {
-    await i18n.changeLanguage('en');
-    const message: ChatMessage = {
-      id: 'u-1',
-      role: 'user',
-      content: 'gaji 10 juta',
-    };
-
-    const html = renderToString(React.createElement(ChatMessageItem, { message }));
-    expect(html).toContain('gaji 10 juta');
-    expect(html).toContain('max-w-[85%]');
-    expect(html).toContain('w-fit');
-    expect(html).toContain('max-w-full');
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('data-state="output-error"');
+    expect(html).toContain('Category &#x27;missing&#x27; not found.');
   });
 });
 
 describe('ChatMessageList with error', () => {
   test('renders error banner and suppresses thinking animation on error', async () => {
     await i18n.changeLanguage('en');
-    const messages: ChatMessage[] = [
-      { id: 'u-1', role: 'user', content: 'What did I spend?' },
+    const messages: UIMessage[] = [
+      textMessage('u-1', 'user', 'What did I spend?'),
       {
         id: 'a-1',
         role: 'assistant',
-        content: '',
-        isStreaming: false,
-        error: 'An error occurred.',
+        parts: [{ type: 'text', text: '' }],
       },
     ];
 
     const html = renderToString(
       React.createElement(ChatMessageList, {
         messages,
+        status: 'streaming',
         error: 'An error occurred.',
         onSuggestion: () => {},
       }),
@@ -175,23 +186,20 @@ describe('ChatMessageList with error', () => {
     expect(html).not.toContain('Thinking');
   });
 
-  test('suppresses thinking animation even if assistant is still flagged isStreaming when error banner is present', async () => {
+  test('shows pending assistant thinking while last message is a user turn and status is streaming', async () => {
     await i18n.changeLanguage('en');
-    const messages: ChatMessage[] = [
-      { id: 'u-1', role: 'user', content: 'What did I spend?' },
-      { id: 'a-1', role: 'assistant', content: '', isStreaming: true },
-    ];
+    const messages: UIMessage[] = [textMessage('u-1', 'user', 'What did I spend?')];
 
     const html = renderToString(
       React.createElement(ChatMessageList, {
         messages,
-        error: 'An error occurred.',
+        status: 'streaming',
+        error: null,
         onSuggestion: () => {},
       }),
     );
 
     expect(html).toContain('What did I spend?');
-    expect(html).toContain('An error occurred.');
-    expect(html).not.toContain('Thinking');
+    expect(html).toContain('Thinking');
   });
 });

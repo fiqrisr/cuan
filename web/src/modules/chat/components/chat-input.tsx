@@ -7,10 +7,10 @@ type ChatInputProps = {
   value: string;
   onChange: (v: string) => void;
   onSubmit: (e: React.FormEvent) => void;
-  isLoading: boolean;
+  disabled?: boolean;
 };
 
-export function ChatInput({ value, onChange, onSubmit, isLoading }: ChatInputProps) {
+export function ChatInput({ value, onChange, onSubmit, disabled = false }: ChatInputProps) {
   const { t } = useTranslation();
   return (
     <div className="shrink-0 px-5 pt-4 pb-26 lg:pb-4 bg-workspace/90 backdrop-blur-xl border-t border-border">
@@ -21,14 +21,14 @@ export function ChatInput({ value, onChange, onSubmit, isLoading }: ChatInputPro
             onChange={e => onChange(e.target.value)}
             placeholder={t('chat.inputPlaceholder')}
             className="flex-1 bg-transparent border-none focus:outline-none focus:ring-0 text-sm text-foreground placeholder:text-muted-foreground/60 px-4 py-2.5"
-            disabled={isLoading}
+            disabled={disabled}
             aria-label="Chat message"
           />
           <Button
             type="submit"
             size="icon"
             className="rounded-xl shrink-0 h-9 w-9 p-0 min-w-0"
-            disabled={isLoading || !value.trim()}
+            disabled={disabled || !value.trim()}
             aria-label={t('chat.send')}
           >
             <ArrowUp size={16} strokeWidth={2.5} />
