@@ -19,12 +19,12 @@
     "db:migrate:remote": "wrangler d1 migrations apply cuan --remote"
   },
   "dependencies": {
-    "@ai-sdk/openai": "^3.0.74",
+    "@ai-sdk/openai": "^4.0.145",
     "@cuan/elysia-logger": "workspace:*",
     "@cuan/elysia-rate-limiter": "workspace:*",
     "@elysia/openapi": "^1.4.16",
     "@elysiajs/cors": "^1.4.2",
-    "ai": "^6.0.209",
+    "ai": "^7.1.22",
     "better-auth": "^1.6.20",
     "drizzle-orm": "^0.45.2",
     "elysia": "^1.4.29",
